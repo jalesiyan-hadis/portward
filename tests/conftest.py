@@ -10,12 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import keyring
+import mcp_types as types
 import pytest
 import yaml
 from fakes import FakeDb, FakeRunner
 from keyring.backend import KeyringBackend
-from mcp import types
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client as McpClient
 
 from portward.audit import AuditLog
 from portward.config import load_config
@@ -147,9 +147,9 @@ class Client:
     async def call(self, tool: str, **args: Any) -> Result:
         res = await self.session.call_tool(tool, args)
         text = "\n".join(c.text for c in res.content if isinstance(c, types.TextContent))
-        if res.isError:
+        if res.is_error:
             return Result(True, text)
-        data = res.structuredContent
+        data = res.structured_content
         if isinstance(data, dict) and set(data) == {"result"}:
             data = data["result"]
         if data is None:
@@ -168,6 +168,7 @@ class Harness:
     runner: FakeRunner = field(default_factory=FakeRunner)
     db: FakeDb = field(default_factory=FakeDb)
     prompter: Prompter = field(default_factory=Prompter)
+    protocol: str = "auto"  # "auto" negotiates the modern protocol, as Claude Code does; "legacy" the handshake era
 
     @property
     def config_path(self) -> Path:
@@ -185,7 +186,7 @@ class Harness:
         server = build_server(config, tunnels, self.db, audit, elicit_timeout_s=elicit_timeout_s)
         callback = None if self.prompter.mode == "unsupported" else self.prompter
         try:
-            async with create_connected_server_and_client_session(server, elicitation_callback=callback) as s:
+            async with McpClient(server, mode=self.protocol, elicitation_callback=callback) as s:
                 yield Client(s)
         finally:
             await tunnels.close()
@@ -194,3 +195,9 @@ class Harness:
 @pytest.fixture
 def h(tmp_path: Path) -> Harness:
     return Harness(tmp_path)
+
+
+@pytest.fixture(params=["legacy", "auto"])
+def hp(tmp_path: Path, request: pytest.FixtureRequest) -> Harness:
+    """Harness run once per protocol generation, for scenarios that prompt."""
+    return Harness(tmp_path, protocol=request.param)

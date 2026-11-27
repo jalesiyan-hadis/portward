@@ -98,22 +98,22 @@ async def test_http_forward_pins_context_and_passes_status(h: Harness) -> None:
     assert out["status"] == 201
 
 
-async def test_read_only_once_prompts_once_and_sets_read_only_session(h: Harness) -> None:
-    h.db.grants = RO_GRANTS
-    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "once"}})
-    async with h.client() as c:
+async def test_read_only_once_prompts_once_and_sets_read_only_session(hp: Harness) -> None:
+    hp.db.grants = RO_GRANTS
+    hp.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "once"}})
+    async with hp.client() as c:
         first = await c.ok("query", env="prod", sql="SELECT 1 AS x")
         second = await c.ok("query", env="prod", sql="SELECT 1 AS x")
-    assert h.prompter.count == 1
+    assert hp.prompter.count == 1
     assert first["rows"] == [[1]] and second["rows"] == [[1]]
-    assert "SET SESSION TRANSACTION READ ONLY" in h.db.statements
+    assert "SET SESSION TRANSACTION READ ONLY" in hp.db.statements
 
 
-async def test_run_script_injects_both_aliases_and_masks_passwords(h: Harness, monkeypatch) -> None:
+async def test_run_script_injects_both_aliases_and_masks_passwords(hp: Harness, monkeypatch) -> None:
     monkeypatch.setenv("PW_PROD", "pw-prod")
     pt, pp = free_port(), free_port()
-    h.db.grants = RO_GRANTS
-    h.write_config(
+    hp.db.grants = RO_GRANTS
+    hp.write_config(
         {
             "test": {"db": db(pt, instance="p:r:test"), "confirm": "never", "inject": DEFAULT_INJECT},
             "prod": {
@@ -127,10 +127,10 @@ async def test_run_script_injects_both_aliases_and_masks_passwords(h: Harness, m
     async def echo_env(call: RunCall) -> Completed:
         return Completed(0, "\n".join(f"{k}={v}" for k, v in sorted(call.env.items())).encode(), b"")
 
-    h.runner.script(["env"], echo_env)
-    async with h.client() as c:
+    hp.runner.script(["env"], echo_env)
+    async with hp.client() as c:
         out = await c.ok("run_script", env=["test", "prod"], command=["env"])
-    (child,) = [r for r in h.runner.runs if r.argv == ["env"]]
+    (child,) = [r for r in hp.runner.runs if r.argv == ["env"]]
     assert child.env["REMOTE_DB_HOST"] == "127.0.0.1"
     assert child.env["REMOTE_DB_PORT"] == str(pt)
     assert child.env["REMOTE_DB_PASSWORD"] == "pw-test"
@@ -155,7 +155,8 @@ async def test_wait_for_rollout_ready_with_image_and_restarted_forward(h: Harnes
     assert len(forwards) == 2
     assert not forwards[0].running
     rollout_at = next(i for i, a in enumerate(h.runner.commands) if "rollout" in a)
-    assert h.runner.commands.index(forwards[1].argv) > rollout_at
+    last_forward_at = max(i for i, a in enumerate(h.runner.commands) if "port-forward" in a)
+    assert last_forward_at > rollout_at
 
 
 async def test_each_tool_call_writes_one_audit_line_without_secrets(h: Harness) -> None:
@@ -204,12 +205,12 @@ async def test_read_only_refuses_grant_option(h: Harness) -> None:
     assert "WITH GRANT OPTION" in res.text
 
 
-async def test_confirm_always_prompts_every_call(h: Harness) -> None:
-    h.write_config({"test": {"db": db(free_port()), "confirm": "always"}})
-    async with h.client() as c:
+async def test_confirm_always_prompts_every_call(hp: Harness) -> None:
+    hp.write_config({"test": {"db": db(free_port()), "confirm": "always"}})
+    async with hp.client() as c:
         for _ in range(3):
             await c.ok("query", env="test", sql="SELECT 1 AS x")
-    assert h.prompter.count == 3
+    assert hp.prompter.count == 3
 
 
 async def test_read_only_api_refuses_post_without_forward_or_prompt(h: Harness) -> None:
@@ -249,13 +250,13 @@ async def test_forward_refused_under_confirm_always(h: Harness) -> None:
     assert h.prompter.count == 0
 
 
-async def test_forward_prompts_once_and_returns_port(h: Harness) -> None:
+async def test_forward_prompts_once_and_returns_port(hp: Harness) -> None:
     p = free_port()
-    h.write_config({"test": {"db": db(p), "confirm": "once"}})
-    async with h.client() as c:
+    hp.write_config({"test": {"db": db(p), "confirm": "once"}})
+    async with hp.client() as c:
         first = await c.ok("forward", env="test", target="db")
         second = await c.ok("forward", env="test", target="db")
-    assert h.prompter.count == 1
+    assert hp.prompter.count == 1
     assert first == {"host": "127.0.0.1", "port": p}
     assert second == {"host": "127.0.0.1", "port": p}
 
@@ -379,17 +380,22 @@ async def test_every_kubectl_call_carries_context(h: Harness) -> None:
 # --- error handling --------------------------------------------------------------------------
 
 
+_UNCONFIRMED = [
+    ("decline", "declined", "prompt_declined"),
+    ("cancel", "cancelled", "prompt_declined"),
+    ("accept_false", "not confirmed", "prompt_declined"),
+    ("unsupported", "cannot show confirmation prompts", "refused_error"),
+]
+
+
+# The server-side timeout exists only on the legacy protocol: on the modern one the server holds no wait.
 @pytest.mark.parametrize(
-    ("mode", "reason", "decision"),
-    [
-        ("decline", "declined", "prompt_declined"),
-        ("cancel", "cancelled", "prompt_declined"),
-        ("accept_false", "not confirmed", "prompt_declined"),
-        ("unsupported", "elicitation failed", "refused_error"),
-        ("delay", "timed out", "refused_error"),
-    ],
+    ("protocol", "mode", "reason", "decision"),
+    [(p, *row) for p in ("legacy", "auto") for row in _UNCONFIRMED]
+    + [("legacy", "delay", "timed out", "refused_error")],
 )
-async def test_unconfirmed_prompt_refuses(h: Harness, mode: str, reason: str, decision: str) -> None:
+async def test_unconfirmed_prompt_refuses(h: Harness, protocol: str, mode: str, reason: str, decision: str) -> None:
+    h.protocol = protocol
     h.prompter.mode = mode
     h.write_config({"test": {"db": db(free_port()), "confirm": "once"}})
     async with h.client(elicit_timeout_s=0.2) as c:
@@ -451,14 +457,14 @@ async def test_unknown_alias_lists_valid_aliases(h: Harness) -> None:
     assert "alpha" in res.text and "beta" in res.text
 
 
-async def test_run_script_refuses_on_role_grant_before_spawning(h: Harness) -> None:
-    h.db.grants = ["GRANT USAGE ON *.* TO `ro`@`%`", SUPERUSER_GRANT]
-    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "once", "inject": DEFAULT_INJECT}})
-    async with h.client() as c:
+async def test_run_script_refuses_on_role_grant_before_spawning(hp: Harness) -> None:
+    hp.db.grants = ["GRANT USAGE ON *.* TO `ro`@`%`", SUPERUSER_GRANT]
+    hp.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "once", "inject": DEFAULT_INJECT}})
+    async with hp.client() as c:
         res = await c.call("run_script", env="prod", command=["python", "x.py"])
     assert res.is_error
     assert SUPERUSER_GRANT in res.text
-    assert [r for r in h.runner.runs if r.argv[0] == "python"] == []
+    assert [r for r in hp.runner.runs if r.argv[0] == "python"] == []
 
 
 async def test_read_only_get_closes_forward(h: Harness) -> None:
