@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import os
 
+import mcp_types
 import pymysql
 import pytest
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
 
 from portward.audit import AuditLog
 from portward.cli import main
@@ -27,14 +28,12 @@ async def _select_one(alias: str, tmp_path) -> None:
     server = build_server(load_config(), tunnels, pymysql.connect, AuditLog(tmp_path / "audit.jsonl"))
 
     async def accept(context, params):
-        from mcp import types
-
-        return types.ElicitResult(action="accept", content={"confirm": True})
+        return mcp_types.ElicitResult(action="accept", content={"confirm": True})
 
     try:
-        async with create_connected_server_and_client_session(server, elicitation_callback=accept) as s:
+        async with Client(server, elicitation_callback=accept) as s:
             res = await s.call_tool("query", {"env": alias, "sql": "SELECT 1 AS x"})
-            assert not res.isError, res.content
+            assert not res.is_error, res.content
     finally:
         await tunnels.close()
 
