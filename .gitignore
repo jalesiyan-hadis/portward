@@ -1,0 +1,8 @@
+.claude/spec-workflow.json
+.claude/.spec-loop/
+.claude/spec/
+__pycache__/
+.venv/
+dist/
+.coverage
+htmlcov/

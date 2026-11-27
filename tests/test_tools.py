@@ -1,0 +1,483 @@
+"""MCP tool behaviour, exercised through an in-memory client session against build_server()."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import socket
+import time
+
+import pytest
+from conftest import Harness, api, db, free_port
+from fakes import RunCall
+
+from portward.tunnels import Completed
+
+RO_GRANTS = ["GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT ON `app`.* TO `ro`@`%`"]
+SUPERUSER_GRANT = "GRANT `cloudsqlsuperuser`@`%` TO `ro`@`%`"
+DEFAULT_INJECT = {
+    "REMOTE_DB_HOST": "db.host",
+    "REMOTE_DB_PORT": "db.port",
+    "REMOTE_DB_USERNAME": "db.user",
+    "REMOTE_DB_PASSWORD": "db.password",
+    "REMOTE_DB_NAME": "db.name",
+}
+
+
+def script_rollout(h: Harness, *, pod_images: list[str], rollout=None) -> list[RunCall]:
+    """Script svc/deployment/pods lookups; returns the list that collects pod polls."""
+    h.runner.script(["get", "svc", "web"], (0, json.dumps({"spec": {"selector": {"app": "web"}}})))
+    deployment = {
+        "metadata": {"name": "web"},
+        "spec": {"selector": {"matchLabels": {"app": "web"}}, "template": {"metadata": {"labels": {"app": "web"}}}},
+    }
+    h.runner.script(["get", "deployments"], (0, json.dumps({"items": [deployment]})))
+    h.runner.script(["rollout", "status"], rollout or (0, 'deployment "web" successfully rolled out'))
+    polls: list[RunCall] = []
+
+    async def pods(call: RunCall) -> Completed:
+        image = pod_images[min(len(polls), len(pod_images) - 1)]
+        polls.append(call)
+        pod = {
+            "metadata": {"name": "web-1"},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "containerStatuses": [{"name": "web", "ready": True, "image": image}],
+            },
+        }
+        return Completed(0, json.dumps({"items": [pod]}).encode(), b"")
+
+    h.runner.script(["get", "pods"], pods)
+    return polls
+
+
+# --- happy path ------------------------------------------------------------------------------
+
+
+async def test_query_read_write_never_starts_proxy_without_prompt(h: Harness) -> None:
+    p = free_port()
+    h.write_config({"test": {"db": db(p), "confirm": "never"}})
+    async with h.client() as c:
+        out = await c.ok("query", env="test", sql="SELECT 1 AS x")
+    assert [proc.argv for proc in h.runner.proxies()] == [["cloud-sql-proxy", "--port", str(p), "p:r:i"]]
+    assert h.prompter.count == 0
+    assert out["columns"] == ["x"]
+    assert out["rows"] == [[1]]
+    assert out["row_count"] == 1
+    assert out["truncated"] is False
+
+
+async def test_proxy_is_reused_across_queries(h: Harness) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    async with h.client() as c:
+        await c.ok("query", env="test", sql="SELECT 1 AS x")
+        await c.ok("query", env="test", sql="SELECT 1 AS x")
+    assert len(h.runner.proxies()) == 1
+
+
+async def test_aliases_on_one_instance_share_proxy(h: Harness) -> None:
+    p = free_port()
+    h.write_config({"a": {"db": db(p), "confirm": "never"}, "b": {"db": db(p), "confirm": "never"}})
+    async with h.client() as c:
+        await c.ok("query", env="a", sql="SELECT 1 AS x")
+        await c.ok("query", env="b", sql="SELECT 1 AS x")
+        status = await c.ok("status")
+    assert len(h.runner.proxies()) == 1
+    assert len([t for t in status["tunnels"] if t["kind"] == "db"]) == 1
+
+
+async def test_http_forward_pins_context_and_passes_status(h: Harness) -> None:
+    h.write_config({"test": {"api": api(free_port()), "confirm": "never"}})
+    h.runner.routes[("POST", "/run")] = (201, {"ok": True})
+    async with h.client() as c:
+        out = await c.ok("http", env="test", method="POST", path="/run", body={"a": 1})
+    (fwd,) = h.runner.forwards()
+    assert "--context" in fwd.argv and fwd.argv[fwd.argv.index("--context") + 1] == "ctx-test"
+    assert "svc/web" in fwd.argv
+    assert out["status"] == 201
+
+
+async def test_read_only_once_prompts_once_and_sets_read_only_session(h: Harness) -> None:
+    h.db.grants = RO_GRANTS
+    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "once"}})
+    async with h.client() as c:
+        first = await c.ok("query", env="prod", sql="SELECT 1 AS x")
+        second = await c.ok("query", env="prod", sql="SELECT 1 AS x")
+    assert h.prompter.count == 1
+    assert first["rows"] == [[1]] and second["rows"] == [[1]]
+    assert "SET SESSION TRANSACTION READ ONLY" in h.db.statements
+
+
+async def test_run_script_injects_both_aliases_and_masks_passwords(h: Harness, monkeypatch) -> None:
+    monkeypatch.setenv("PW_PROD", "pw-prod")
+    pt, pp = free_port(), free_port()
+    h.db.grants = RO_GRANTS
+    h.write_config(
+        {
+            "test": {"db": db(pt, instance="p:r:test"), "confirm": "never", "inject": DEFAULT_INJECT},
+            "prod": {
+                "db": db(pp, instance="p:r:prod", access="read_only", password="env:PW_PROD"),
+                "confirm": "once",
+                "inject": {k.replace("REMOTE_", "PROD_"): v for k, v in DEFAULT_INJECT.items()},
+            },
+        }
+    )
+
+    async def echo_env(call: RunCall) -> Completed:
+        return Completed(0, "\n".join(f"{k}={v}" for k, v in sorted(call.env.items())).encode(), b"")
+
+    h.runner.script(["env"], echo_env)
+    async with h.client() as c:
+        out = await c.ok("run_script", env=["test", "prod"], command=["env"])
+    (child,) = [r for r in h.runner.runs if r.argv == ["env"]]
+    assert child.env["REMOTE_DB_HOST"] == "127.0.0.1"
+    assert child.env["REMOTE_DB_PORT"] == str(pt)
+    assert child.env["REMOTE_DB_PASSWORD"] == "pw-test"
+    assert child.env["PROD_DB_PORT"] == str(pp)
+    assert child.env["PROD_DB_PASSWORD"] == "pw-prod"
+    assert "REMOTE_DB_PASSWORD=****" in out["stdout"]
+    assert "PROD_DB_PASSWORD=****" in out["stdout"]
+    assert "pw-test" not in out["stdout"] and "pw-prod" not in out["stdout"]
+
+
+async def test_wait_for_rollout_ready_with_image_and_restarted_forward(h: Harness) -> None:
+    h.write_config({"test": {"api": api(free_port(), health_path="/health"), "confirm": "never"}})
+    h.runner.routes[("GET", "/health")] = (200, "ok")
+    script_rollout(h, pod_images=["gcr.io/x/web:build-42"])
+    async with h.client() as c:
+        await c.ok("http", env="test", method="GET", path="/health")
+        out = await c.ok("wait_for_rollout", env="test", image="build-42", timeout_s=30)
+    assert out["ready"] is True
+    assert out["deployment"] == "web"
+    assert "build-42" in out["image"]
+    forwards = h.runner.forwards()
+    assert len(forwards) == 2
+    assert not forwards[0].running
+    rollout_at = next(i for i, a in enumerate(h.runner.commands) if "rollout" in a)
+    assert h.runner.commands.index(forwards[1].argv) > rollout_at
+
+
+async def test_each_tool_call_writes_one_audit_line_without_secrets(h: Harness) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    async with h.client() as c:
+        await c.ok("query", env="test", sql="SELECT 1 AS x")
+        status = await c.ok("status")
+    entries = [e for e in status["audit"] if e["tool"] == "query"]
+    assert len(entries) == 1
+    (entry,) = entries
+    assert entry["aliases"] == ["test"]
+    assert entry["detail"] == "SELECT 1 AS x"
+    assert entry["decision"] == "allowed"
+    assert entry["outcome"] == "1 rows"
+    assert "pw-test" not in json.dumps(status["audit"])
+
+
+# --- edge cases ------------------------------------------------------------------------------
+
+
+async def test_read_only_refuses_role_grant(h: Harness) -> None:
+    h.db.grants = ["GRANT USAGE ON *.* TO `ro`@`%`", SUPERUSER_GRANT]
+    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "never"}})
+    async with h.client() as c:
+        res = await c.call("query", env="prod", sql="SELECT 1 AS x")
+    assert res.is_error
+    assert SUPERUSER_GRANT in res.text
+    assert not [s for s in h.db.statements if s.strip().upper().startswith("SELECT")]
+
+
+async def test_read_only_refuses_insert_privilege(h: Harness) -> None:
+    h.db.grants = ["GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT, INSERT ON `app`.* TO `ro`@`%`"]
+    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "never"}})
+    async with h.client() as c:
+        res = await c.call("query", env="prod", sql="SELECT 1 AS x")
+    assert res.is_error
+    assert "INSERT" in res.text
+
+
+async def test_read_only_refuses_grant_option(h: Harness) -> None:
+    h.db.grants = ["GRANT SELECT ON `app`.* TO `ro`@`%` WITH GRANT OPTION"]
+    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "never"}})
+    async with h.client() as c:
+        res = await c.call("query", env="prod", sql="SELECT 1 AS x")
+    assert res.is_error
+    assert "WITH GRANT OPTION" in res.text
+
+
+async def test_confirm_always_prompts_every_call(h: Harness) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "always"}})
+    async with h.client() as c:
+        for _ in range(3):
+            await c.ok("query", env="test", sql="SELECT 1 AS x")
+    assert h.prompter.count == 3
+
+
+async def test_read_only_api_refuses_post_without_forward_or_prompt(h: Harness) -> None:
+    h.write_config({"prod": {"api": api(free_port(), access="read_only"), "confirm": "once"}})
+    async with h.client() as c:
+        res = await c.call("http", env="prod", method="POST", path="/x")
+    assert res.is_error
+    assert h.prompter.count == 0
+    assert h.runner.forwards() == []
+
+
+async def test_read_only_api_allows_get_and_head(h: Harness) -> None:
+    h.write_config({"prod": {"api": api(free_port(), access="read_only"), "confirm": "once"}})
+    h.runner.routes[("GET", "/health")] = (200, "ok")
+    async with h.client() as c:
+        get = await c.ok("http", env="prod", method="GET", path="/health")
+        head = await c.ok("http", env="prod", method="HEAD", path="/health")
+    assert get["status"] == 200
+    assert head["status"] == 200
+
+
+async def test_forward_refused_when_resource_read_only(h: Harness) -> None:
+    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "never"}})
+    async with h.client() as c:
+        res = await c.call("forward", env="prod", target="db")
+    assert res.is_error
+    assert "raw port bypasses" in res.text
+    assert h.runner.proxies() == []
+
+
+async def test_forward_refused_under_confirm_always(h: Harness) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "always"}})
+    async with h.client() as c:
+        res = await c.call("forward", env="test", target="db")
+    assert res.is_error
+    assert "raw port bypasses" in res.text
+    assert h.prompter.count == 0
+
+
+async def test_forward_prompts_once_and_returns_port(h: Harness) -> None:
+    p = free_port()
+    h.write_config({"test": {"db": db(p), "confirm": "once"}})
+    async with h.client() as c:
+        first = await c.ok("forward", env="test", target="db")
+        second = await c.ok("forward", env="test", target="db")
+    assert h.prompter.count == 1
+    assert first == {"host": "127.0.0.1", "port": p}
+    assert second == {"host": "127.0.0.1", "port": p}
+
+
+async def test_run_script_refuses_duplicate_inject_variable(h: Harness) -> None:
+    h.write_config(
+        {
+            "a": {"db": db(free_port(), instance="p:r:a"), "confirm": "never", "inject": {"REMOTE_DB_HOST": "db.host"}},
+            "b": {"db": db(free_port(), instance="p:r:b"), "confirm": "never", "inject": {"REMOTE_DB_HOST": "db.host"}},
+        }
+    )
+    async with h.client() as c:
+        res = await c.call("run_script", env=["a", "b"], command=["env"])
+    assert res.is_error
+    assert "REMOTE_DB_HOST" in res.text
+    assert h.runner.commands == []
+
+
+async def test_query_refuses_multiple_statements(h: Harness) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    async with h.client() as c:
+        res = await c.call("query", env="test", sql="SELECT 1; DELETE FROM t")
+    assert res.is_error
+    assert "multiple statements" in res.text
+    assert "DELETE FROM t" not in h.db.statements
+
+
+async def test_semicolon_inside_string_literal_is_one_statement(h: Harness) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    async with h.client() as c:
+        out = await c.ok("query", env="test", sql="SELECT 'a;b' AS s")
+    assert out["rows"] == [[1]]
+
+
+async def test_query_truncates_to_default_500(h: Harness) -> None:
+    h.db.rows = [(i,) for i in range(600)]
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    async with h.client() as c:
+        out = await c.ok("query", env="test", sql="SELECT x FROM t")
+    assert len(out["rows"]) == 500
+    assert out["row_count"] == 500
+    assert out["truncated"] is True
+
+
+async def test_query_caps_max_rows_at_5000(h: Harness) -> None:
+    h.db.rows = [(i,) for i in range(6000)]
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    async with h.client() as c:
+        out = await c.ok("query", env="test", sql="SELECT x FROM t", max_rows=10000)
+    assert len(out["rows"]) == 5000
+    assert out["truncated"] is True
+
+
+async def test_api_forward_restarts_after_crash(h: Harness) -> None:
+    h.write_config({"test": {"api": api(free_port()), "confirm": "never"}})
+    h.runner.routes[("GET", "/health")] = (200, "ok")
+    async with h.client() as c:
+        await c.ok("http", env="test", method="GET", path="/health")
+        h.runner.crash_forward()
+        deadline = time.monotonic() + 10
+        reconnects = 0
+        while time.monotonic() < deadline:
+            status = await c.ok("status")
+            (entry,) = [t for t in status["tunnels"] if t["kind"] == "api"]
+            reconnects = entry["reconnects"]
+            if reconnects:
+                break
+            await asyncio.sleep(0.1)
+        after = await c.ok("http", env="test", method="GET", path="/health")
+    assert reconnects == 1
+    assert after["status"] == 200
+
+
+async def test_run_script_trims_large_stdout(h: Harness) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never", "inject": DEFAULT_INJECT}})
+    big = "".join(f"line-{i:05d}\n" for i in range(10000))
+    h.runner.script(["python", "big.py"], (0, big))
+    async with h.client() as c:
+        out = await c.ok("run_script", env="test", command=["python", "big.py"])
+    assert len(out["stdout"].encode()) <= 20 * 1024 + 100
+    assert "line-00000" in out["stdout"]
+    assert "line-09999" in out["stdout"]
+    assert "bytes trimmed" in out["stdout"]
+
+
+async def test_wait_for_rollout_waits_for_new_image(h: Harness) -> None:
+    h.write_config({"test": {"api": api(free_port()), "confirm": "never"}})
+    polls = script_rollout(h, pod_images=["gcr.io/x/web:build-41", "gcr.io/x/web:build-42"])
+    async with h.client() as c:
+        out = await c.ok("wait_for_rollout", env="test", image="build-42", timeout_s=30)
+    assert out["ready"] is True
+    assert "build-42" in out["image"]
+    assert len(polls) >= 2
+
+
+async def test_every_kubectl_call_carries_context(h: Harness) -> None:
+    h.write_config(
+        {
+            "rw": {"api": api(free_port(), context="ctx-rw"), "confirm": "never"},
+            "ro": {
+                "api": api(free_port(), context="ctx-ro", access="read_only"),
+                "db": db(free_port(), password="k8s:ctx-ro/ns/sec/KEY"),
+                "confirm": "never",
+            },
+        }
+    )
+    h.runner.routes[("GET", "/health")] = (200, "ok")
+    secret = {"data": {"KEY": base64.b64encode(b"s3cret").decode()}}
+    h.runner.script(["get", "secret"], (0, json.dumps(secret)))
+    script_rollout(h, pod_images=["gcr.io/x/web:build-42"])
+    async with h.client() as c:
+        await c.ok("http", env="rw", method="GET", path="/health")
+        await c.ok("wait_for_rollout", env="rw", image="build-42", timeout_s=30)
+        await c.ok("http", env="ro", method="GET", path="/health")
+        await c.ok("query", env="ro", sql="SELECT 1 AS x")
+    kubectl = [a for a in h.runner.commands if a[0] == "kubectl"]
+    assert len(kubectl) >= 6
+    assert all("--context" in a for a in kubectl)
+
+
+# --- error handling --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason", "decision"),
+    [
+        ("decline", "declined", "prompt_declined"),
+        ("cancel", "cancelled", "prompt_declined"),
+        ("accept_false", "not confirmed", "prompt_declined"),
+        ("unsupported", "elicitation failed", "refused_error"),
+        ("delay", "timed out", "refused_error"),
+    ],
+)
+async def test_unconfirmed_prompt_refuses(h: Harness, mode: str, reason: str, decision: str) -> None:
+    h.prompter.mode = mode
+    h.write_config({"test": {"db": db(free_port()), "confirm": "once"}})
+    async with h.client(elicit_timeout_s=0.2) as c:
+        res = await c.call("query", env="test", sql="SELECT 1 AS x")
+        status = await c.ok("status")
+    assert res.is_error
+    assert reason in res.text
+    (entry,) = [e for e in status["audit"] if e["tool"] == "query"]
+    assert entry["decision"] == decision
+    assert h.runner.proxies() == []
+
+
+async def test_busy_local_port_reported(h: Harness) -> None:
+    p = free_port()
+    h.write_config({"test": {"db": db(p), "confirm": "never"}})
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", p))
+        holder.listen()
+        async with h.client() as c:
+            res = await c.call("query", env="test", sql="SELECT 1 AS x")
+    assert res.is_error
+    assert str(p) in res.text
+    assert h.runner.proxies() == []
+
+
+@pytest.mark.parametrize("ref", ["k8s:ctx/ns/sec/KEY", "keyring:portward/prod", "env:PORTWARD_TEST_UNSET"])
+async def test_unresolvable_secret_names_reference(h: Harness, ref: str) -> None:
+    h.runner.script(["get", "secret"], (0, json.dumps({"data": {"OTHER": base64.b64encode(b"x").decode()}})))
+    h.write_config({"test": {"db": db(free_port(), password=ref), "confirm": "never"}})
+    async with h.client() as c:
+        res = await c.call("query", env="test", sql="SELECT 1 AS x")
+    assert res.is_error
+    assert ref in res.text
+
+
+async def test_wait_for_rollout_times_out(h: Harness) -> None:
+    async def hang(call: RunCall) -> Completed:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    h.write_config({"test": {"api": api(free_port()), "confirm": "never"}})
+    script_rollout(h, pod_images=["gcr.io/x/web:build-42"], rollout=hang)
+    async with h.client() as c:
+        started = time.monotonic()
+        res = await c.call("wait_for_rollout", env="test", timeout_s=5)
+        elapsed = time.monotonic() - started
+    assert res.is_error
+    assert "timed out" in res.text
+    assert elapsed < 7
+
+
+async def test_unknown_alias_lists_valid_aliases(h: Harness) -> None:
+    h.write_config(
+        {"alpha": {"db": db(free_port(), instance="p:r:a")}, "beta": {"db": db(free_port(), instance="p:r:b")}}
+    )
+    async with h.client() as c:
+        res = await c.call("query", env="nope", sql="SELECT 1")
+    assert res.is_error
+    assert "alpha" in res.text and "beta" in res.text
+
+
+async def test_run_script_refuses_on_role_grant_before_spawning(h: Harness) -> None:
+    h.db.grants = ["GRANT USAGE ON *.* TO `ro`@`%`", SUPERUSER_GRANT]
+    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "once", "inject": DEFAULT_INJECT}})
+    async with h.client() as c:
+        res = await c.call("run_script", env="prod", command=["python", "x.py"])
+    assert res.is_error
+    assert SUPERUSER_GRANT in res.text
+    assert [r for r in h.runner.runs if r.argv[0] == "python"] == []
+
+
+async def test_read_only_get_closes_forward(h: Harness) -> None:
+    h.write_config({"prod": {"api": api(free_port(), access="read_only"), "confirm": "never"}})
+    h.runner.routes[("GET", "/health")] = (200, "ok")
+    async with h.client() as c:
+        out = await c.ok("http", env="prod", method="GET", path="/health")
+        status = await c.ok("status")
+    assert out["status"] == 200
+    (fwd,) = h.runner.forwards()
+    assert not fwd.running
+    assert [t for t in status["tunnels"] if t["kind"] == "api"] == []
+
+
+async def test_config_edit_mid_session_has_no_effect(h: Harness) -> None:
+    h.db.grants = RO_GRANTS
+    h.write_config({"prod": {"db": db(free_port(), access="read_only"), "confirm": "once"}})
+    async with h.client() as c:
+        h.write_config({"prod": {"db": db(free_port(), access="read_write"), "confirm": "never"}})
+        await c.call("query", env="prod", sql="DELETE FROM t")
+    assert any(s.upper().startswith("SHOW GRANTS") for s in h.db.statements)
+    assert "SET SESSION TRANSACTION READ ONLY" in h.db.statements

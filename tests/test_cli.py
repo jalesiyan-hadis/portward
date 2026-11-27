@@ -1,0 +1,153 @@
+"""CLI behaviour through cli.main(argv) with the fake runner, fake DB and scripted questionary answers."""
+
+from __future__ import annotations
+
+import io
+import json
+import urllib.request
+from typing import Any
+
+import pytest
+import questionary
+from conftest import Harness, db, free_port
+
+from portward.cli import main
+from portward.config import load_config
+
+
+class ScriptedQuestions:
+    """Answers questionary prompts by message substring; falls back to the prompt's default."""
+
+    def __init__(self, answers: dict[str, Any]) -> None:
+        self.answers = answers
+        self.asked: list[str] = []
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for kind in ("select", "checkbox", "text", "confirm", "autocomplete"):
+            monkeypatch.setattr(questionary, kind, self._prompt)
+
+    def _prompt(self, message: str, *args: Any, default: Any = None, **kwargs: Any) -> Any:
+        self.asked.append(message)
+        answer = next((v for k, v in self.answers.items() if k.lower() in message.lower()), default)
+        if answer is None and kwargs.get("choices"):
+            raise AssertionError(f"no scripted answer for {message!r}")
+
+        class _Question:
+            def ask(self) -> Any:
+                return answer
+
+        return _Question()
+
+
+def script_gcloud_inventory(h: Harness) -> None:
+    h.runner.script(["projects", "list"], (0, json.dumps([{"projectId": "p1", "name": "Project One"}])))
+    h.runner.script(
+        ["sql", "instances", "list"], (0, json.dumps([{"name": "main", "connectionName": "p1:europe-west6:main"}]))
+    )
+    h.runner.script(["sql", "users", "list"], (0, json.dumps([{"name": "ro"}, {"name": "root"}])))
+    h.runner.script(["container", "clusters", "list"], (0, "[]"))
+
+
+EXISTING = """\
+envs:
+  # hand-written, keep me exactly
+  test:
+    db:
+      instance: "p:r:test"
+      engine: mysql
+      name: app
+      user: u
+      password: "env:PW_TEST"
+      port: 13306
+      access: read_write   # trailing comment
+    confirm: never
+"""
+
+
+def run_init(h: Harness, monkeypatch: pytest.MonkeyPatch, answers: dict[str, Any]) -> ScriptedQuestions:
+    monkeypatch.setenv("PORTWARD_CONFIG", str(h.config_path))
+    script_gcloud_inventory(h)
+    questions = ScriptedQuestions(answers)
+    questions.install(monkeypatch)
+    assert main(["init"], runner=h.runner, connect_db=h.db) == 0
+    return questions
+
+
+def test_init_appends_alias_leaving_existing_bytes(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    h.config_path.write_text(EXISTING)
+    run_init(
+        h,
+        monkeypatch,
+        {
+            "projects": ["p1"],
+            "Cloud SQL instance": "p1:europe-west6:main",
+            "DB user": "ro",
+            "Database name": "app",
+            "Alias name": "prod",
+            "db.access": "read_only",
+            "Local DB port": "13307",
+        },
+    )
+    text = h.config_path.read_text()
+    assert text.startswith(EXISTING)
+    config = load_config(h.config_path)
+    assert set(config.envs) == {"test", "prod"}
+    assert config.envs["prod"].db.instance == "p1:europe-west6:main"
+    assert config.envs["prod"].db.port == 13307
+
+
+def test_init_asks_before_replacing_existing_alias(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    h.config_path.write_text(EXISTING)
+    questions = run_init(
+        h,
+        monkeypatch,
+        {
+            "projects": ["p1"],
+            "Cloud SQL instance": "p1:europe-west6:main",
+            "DB user": "ro",
+            "Database name": "app",
+            "Alias name": "test",
+            "Replace": False,
+        },
+    )
+    assert any("replace" in m.lower() for m in questions.asked)
+    assert h.config_path.read_text() == EXISTING
+
+
+class _TokenInfo(io.BytesIO):
+    def __enter__(self) -> _TokenInfo:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+def run_doctor(h: Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
+    monkeypatch.setenv("PORTWARD_CONFIG", str(h.config_path))
+    monkeypatch.setattr(
+        urllib.request, "urlopen", lambda *a, **k: _TokenInfo(json.dumps({"email": "dev@example.com"}).encode())
+    )
+    h.runner.script(["gcloud", "--version"], (0, "Google Cloud SDK 500.0.0"))
+    h.runner.script(["kubectl", "version"], (0, "Client Version: v1.31.0"))
+    h.runner.script(["cloud-sql-proxy", "--version"], (0, "cloud-sql-proxy version 2.14.0"))
+    h.runner.script(["application-default", "print-access-token"], (0, "ya29.token"))
+    code = main(["doctor"], runner=h.runner, connect_db=h.db)
+    return code, capsys.readouterr().out
+
+
+def test_doctor_reports_missing_proxy_with_install_hint(h: Harness, monkeypatch, capsys) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    h.runner.missing.add("cloud-sql-proxy")
+    code, out = run_doctor(h, monkeypatch, capsys)
+    assert code != 0
+    assert [ln for ln in out.splitlines() if "cloud-sql-proxy" in ln and "FAIL" in ln]
+    assert "brew install cloud-sql-proxy" in out
+
+
+def test_doctor_reports_adc_account_without_sql_access(h: Harness, monkeypatch, capsys) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    h.runner.proxy_greets = False
+    code, out = run_doctor(h, monkeypatch, capsys)
+    assert code != 0
+    assert "dev@example.com" in out
+    assert "roles/cloudsql.client" in out
