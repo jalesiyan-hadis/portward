@@ -197,6 +197,31 @@ def test_doctor_reports_adc_account_without_sql_access(h: Harness, monkeypatch, 
     assert len(h.runner.proxies()) == 2
 
 
+EXPANDED_SUPERUSER = (
+    "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, SHUTDOWN, PROCESS, REFERENCES, INDEX, ALTER, "
+    "SHOW DATABASES, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, "
+    "CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER ON *.* TO `ro`@`%` "
+    "WITH GRANT OPTION"
+)
+
+
+@pytest.mark.parametrize(
+    ("grant", "hint"),
+    [
+        (EXPANDED_SUPERUSER, "REVOKE `cloudsqlsuperuser`@`%` FROM 'ro'@'%'"),
+        ("GRANT SELECT, INSERT ON `app`.* TO `ro`@`%`", "REVOKE the extra grants/roles from 'ro'@'%'"),
+    ],
+)
+def test_doctor_grants_hint_names_expanded_superuser_role(h: Harness, monkeypatch, capsys, grant, hint) -> None:
+    h.write_config({"prod": {"db": db(free_port(), access="read_only", user="ro"), "confirm": "once"}})
+    h.db.grants = ["GRANT USAGE ON *.* TO `ro`@`%`", grant]
+    code, out = run_doctor(h, monkeypatch, capsys)
+    assert code != 0
+    assert [ln for ln in out.splitlines() if "read-only grants" in ln and "FAIL" in ln]
+    assert hint in out
+    assert ("cloudsqlsuperuser" in out) == (grant == EXPANDED_SUPERUSER)
+
+
 def test_doctor_handshake_passes_on_retry(h: Harness, monkeypatch, capsys) -> None:
     h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
     h.runner.mute_proxies = 1

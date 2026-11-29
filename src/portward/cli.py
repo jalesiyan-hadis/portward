@@ -324,9 +324,25 @@ async def _check_grants(
             await asyncio.to_thread(check)
         report.check(name, True, "only SELECT/USAGE/SHOW VIEW")
     except PolicyError as e:
-        report.check(name, False, str(e), f"REVOKE the extra grants/roles from '{db.user}'@'%' (see README)")
+        report.check(name, False, str(e), _grants_fix(str(e), db.user, db.name))
     except Exception as e:
         report.check(name, False, f"could not connect: {e}", "check the user, password and database name")
+
+
+_EXPANDED_SUPERUSER_RE = re.compile(r"GRANT\s+(?P<privs>.+?)\s+ON\s+\*\.\*\s+TO\s+.*WITH GRANT OPTION", re.IGNORECASE)
+
+
+def _grants_fix(refusal: str, user: str, database: str) -> str:
+    """Name `cloudsqlsuperuser` when the refused line looks like it: MySQL 8 shows the user its active role expanded."""
+    match = _EXPANDED_SUPERUSER_RE.search(refusal)
+    privileges = {p.strip().upper() for p in match.group("privs").split(",")} if match else set()
+    if not privileges - {"SELECT", "USAGE", "SHOW VIEW"}:
+        return f"REVOKE the extra grants/roles from '{user}'@'%' (see README)"
+    return (
+        "this is most likely the `cloudsqlsuperuser` role, which gcloud grants by default (shown expanded in the "
+        f"user's own SHOW GRANTS). As an admin with ROLE_ADMIN, run REVOKE `cloudsqlsuperuser`@`%` FROM '{user}'@'%'; "
+        f"then GRANT SELECT ON {database}.* TO '{user}'@'%'; Don't use REVOKE ALL (fails under partial_revokes)."
+    )
 
 
 async def _check_api(report: _Report, env: EnvAlias, tunnels: Tunnels, runner: Runner) -> None:

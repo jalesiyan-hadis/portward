@@ -141,13 +141,31 @@ Full detail, including what portward does **not** protect against: [docs/securit
 
 This applies only to `read_only` aliases; a `read_write` alias uses whatever user you give it.
 
-```sql
--- as an admin-capable user; a gcloud-created user starts with the cloudsqlsuperuser role
-REVOKE `cloudsqlsuperuser`@`%` FROM 'claude-ro'@'%';
-GRANT SELECT ON app.* TO 'claude-ro'@'%';
-```
+1. **Create the user** with gcloud. gcloud has no `--prompt-for-password`, so generate one:
 
-Use database-level grants: `REVOKE ALL … ON *.*` fails under `partial_revokes`.
+   ```sh
+   PW=$(openssl rand -base64 24)
+   gcloud sql users create claude-ro --instance=<instance> --host=% --password="$PW"
+   ```
+
+   Store the password in the keyring under the alias (see [Storing a `keyring:` password](#storing-a-keyring-password)).
+2. **Revoke the role and grant per database**, as an admin that has `ROLE_ADMIN`:
+
+   ```sql
+   REVOKE `cloudsqlsuperuser`@`%` FROM 'claude-ro'@'%';
+   GRANT SELECT ON app.* TO 'claude-ro'@'%';
+   ```
+
+   - **Why the REVOKE is needed:** gcloud and the Admin API add the `cloudsqlsuperuser` role to every user they create.
+     In the user's own session, MySQL 8 shows that active role expanded into one long
+     `GRANT SELECT, INSERT, … ON *.* TO … WITH GRANT OPTION` line. That line is what `portward doctor` quotes.
+   - **Don't use `REVOKE ALL … ON *.*`:** it fails under `partial_revokes` (error 3879).
+   - **Errors:** 1227 means the admin lacks `ROLE_ADMIN`; 3530 means the role is already revoked.
+   - **Grants are per database:** MySQL has no "all except" grant. Databases created later need their own grant;
+     keep customer databases out by not granting them.
+   - `db.name` must be one of the granted databases (see [Tools](#tools)).
+3. **Verify** with `SHOW GRANTS FOR 'claude-ro'@'%';` as the admin: only `USAGE` and `SELECT` lines, no role line.
+   Then run `portward doctor <alias>`.
 
 ## Tools
 
