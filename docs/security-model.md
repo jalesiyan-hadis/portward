@@ -84,6 +84,8 @@ exception is the machine check in `doctor` (`kubectl version --client`), which t
   - portward governs only calls made through it.
   - Pair it with Claude Code permission rules: deny edits to the config directory, and deny raw `kubectl port-forward`.
   - Give the agent instructions to use portward for DB and API access.
+  - A `keyring:` password stays prompt-protected against other programs only while its macOS Keychain item doesn't
+    "Always Allow" the shared Python interpreter (see the README's "Keychain prompts" note).
 - **Clients that auto-answer elicitation.** The confirmation gate is only as strong as the client's elicitation
   handling. An agent client may answer prompts by itself, and Claude Code `Elicitation` hooks can auto-accept.
   portward cannot tell an auto-accept from a human one.

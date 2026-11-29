@@ -167,6 +167,36 @@ This applies only to `read_only` aliases; a `read_write` alias uses whatever use
 3. **Verify** with `SHOW GRANTS FOR 'claude-ro'@'%';` as the admin: only `USAGE` and `SELECT` lines, no role line.
    Then run `portward doctor <alias>`.
 
+### Storing a `keyring:` password
+
+The keyring **library** ships with portward (a dependency), so nothing extra is needed to *read* passwords. To
+*store* one, use any of these:
+
+- `uvx keyring set portward <alias>` (recommended: no install, and uv is already required)
+- `uv tool install keyring`, then `keyring set portward <alias>`
+- macOS without Python: `security add-generic-password -s portward -a <alias> -w` (prompts for the password;
+  keyring's macOS backend reads the same item)
+
+It takes two words, the service `portward` and the alias, and the alias must match the config reference
+`keyring:portward/<alias>`. The tool that **creates** the item is the one the Keychain trusts, so this choice decides
+which programs get prompted later (see below).
+
+### Keychain prompts (macOS)
+
+`portward doctor` can show macOS Keychain dialogs ("python wants to use your confidential information stored in
+'portward'…"), up to one per alias:
+
+- **Why:** the Keychain item trusts the program that created it, for example the Python behind the `keyring` CLI.
+  portward runs under the uv tool's own Python, which macOS treats as a different program.
+- **`doctor` asks on every run:** it is a fresh process each time and resolves every alias's password.
+- **`serve` asks at most once per alias per Claude Code start**, because it caches each password for its lifetime.
+- **Which apps are trusted:** open Keychain Access, search `portward`, then the Access Control tab.
+
+Prefer **Allow** over **Always Allow**. "Always Allow" trusts the **Python binary**, not portward. uv shares its managed
+interpreters, so other scripts on that interpreter, including ones an agent writes and runs through Bash, could then
+read the password without a prompt. With "Allow", such an attempt shows a dialog you can deny. The trade-off is more
+prompts versus silent access.
+
 ## Tools
 
 | Tool | What it does |
