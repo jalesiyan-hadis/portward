@@ -368,9 +368,15 @@ def _init(runner: Runner) -> int:
         projects = [p["projectId"] for p in sh_json("gcloud", "projects", "list", "--format=json") or []]
         chosen = _ask(
             questionary.checkbox(
-                "Select GCP projects (type to filter)", choices=projects, use_search_filter=True, use_jk_keys=False
+                "Select GCP projects (type to filter, Space to select, Enter to confirm)",
+                choices=projects,
+                use_search_filter=True,
+                use_jk_keys=False,
             )
         )
+        if not chosen:
+            print("no project selected (press Space to select, Enter to confirm); config unchanged", file=sys.stderr)
+            return 1
         for project in chosen:
             text = _init_project(project, path, text, existing, sh, sh_json)
             existing = load_config(path) if text.strip() else None

@@ -114,6 +114,16 @@ def test_init_asks_before_replacing_existing_alias(h: Harness, monkeypatch: pyte
     assert h.config_path.read_text() == EXISTING
 
 
+def test_init_fails_loudly_on_empty_project_selection(h: Harness, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("PORTWARD_CONFIG", str(h.config_path))
+    script_gcloud_inventory(h)
+    ScriptedQuestions({"projects": []}).install(monkeypatch)
+    code = main(["init"], runner=h.runner, connect_db=h.db)
+    assert code == 1
+    assert "no project selected" in capsys.readouterr().err
+    assert not h.config_path.exists()
+
+
 class _TokenInfo(io.BytesIO):
     def __enter__(self) -> _TokenInfo:
         return self

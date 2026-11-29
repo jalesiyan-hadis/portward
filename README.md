@@ -153,7 +153,7 @@ alias, access modes, confirm mode, password reference, local ports and the injec
 config. Entering an existing alias name asks before replacing it, and every other alias is left byte-for-byte unchanged.
 
 - **Keys:** the project list is a multi-select. Type to filter, **Space** to tick (●), **Enter** to confirm. Enter
-  alone submits nothing.
+  alone submits nothing: init then stops with `no project selected` (exit code 1) and leaves the config unchanged.
 - **One alias per project:** init walks through each ticked project in turn, so ticking several projects creates
   several aliases in one run.
 - **Adding more later:** run `portward init` again. New aliases are appended, and existing ones stay byte-identical
