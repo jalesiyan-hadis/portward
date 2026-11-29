@@ -210,6 +210,7 @@ EXPANDED_SUPERUSER = (
     [
         (EXPANDED_SUPERUSER, "REVOKE `cloudsqlsuperuser`@`%` FROM 'ro'@'%'"),
         ("GRANT SELECT, INSERT ON `app`.* TO `ro`@`%`", "REVOKE the extra grants/roles from 'ro'@'%'"),
+        ("GRANT SELECT ON *.* TO `ro`@`%` WITH GRANT OPTION", "REVOKE the extra grants/roles from 'ro'@'%'"),
     ],
 )
 def test_doctor_grants_hint_names_expanded_superuser_role(h: Harness, monkeypatch, capsys, grant, hint) -> None:

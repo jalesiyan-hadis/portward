@@ -329,7 +329,10 @@ async def _check_grants(
         report.check(name, False, f"could not connect: {e}", "check the user, password and database name")
 
 
-_EXPANDED_SUPERUSER_RE = re.compile(r"GRANT\s+(?P<privs>.+?)\s+ON\s+\*\.\*\s+TO\s+.*WITH GRANT OPTION", re.IGNORECASE)
+# Anchored on the quoted grant line, so the "WITH GRANT OPTION is not allowed" prose before it can't match.
+_EXPANDED_SUPERUSER_RE = re.compile(
+    r"(?:^|:\s)GRANT\s+(?P<privs>[^:]+?)\s+ON\s+\*\.\*\s+TO\s+.*WITH GRANT OPTION", re.IGNORECASE
+)
 
 
 def _grants_fix(refusal: str, user: str, database: str) -> str:
