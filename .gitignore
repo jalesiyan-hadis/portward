@@ -1,6 +1,4 @@
-.claude/spec-workflow.json
-.claude/.spec-loop/
-.claude/spec/
+.claude/
 __pycache__/
 .venv/
 dist/
