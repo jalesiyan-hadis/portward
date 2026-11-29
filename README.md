@@ -100,6 +100,22 @@ envs:
     confirm: never
 ```
 
+`inject` maps environment variable names of your choice to connection values, for `run_script` only:
+- **Values:** `db.host`, `db.port`, `db.user`, `db.password`, `db.name`, `api.url`. `api.url` is refused on a
+  `read_only` API (a config error), because a script holding the URL could POST freely.
+- **Scope:** a `run_script` call sets the variables only of the aliases named in that call.
+- **No shared names:** two aliases in one `run_script` call must not set the same variable; such a call is refused.
+- **Custom names:** any names work, for example:
+
+  ```yaml
+      inject:
+        PROD_DB_HOST: db.host
+        PROD_DB_PORT: db.port
+        PROD_DB_USER: db.user
+        PROD_DB_PASSWORD: db.password
+        PROD_DB_NAME: db.name
+  ```
+
 The server reads the config once at start, so edits take effect only after the client restarts.
 No MCP tool writes the config.
 
@@ -167,6 +183,9 @@ config. Entering an existing alias name asks before replacing it, and every othe
 - **Aborting:** Esc or Ctrl-C at any prompt leaves the config unchanged.
 - **Default database name:** the database question sets `db.name`, the default database only (see
   [Tools](#tools)); other granted databases stay reachable with qualified names. Pick one the user has grants on.
+- **Inject names:** init offers only the default `REMOTE_DB_*` names (yes) or none (no). Answering no prints how
+  to add custom names by hand. Every run that wrote an alias ends with a note: the config file can be edited by hand
+  (aliases, `inject` names, ports, confirm mode); then run `portward doctor` and restart Claude Code.
 - **Before connecting Claude Code:** run `portward doctor` (all aliases) or `portward doctor <alias>` afterwards.
 
 ## `portward doctor [alias]`

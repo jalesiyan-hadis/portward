@@ -364,6 +364,7 @@ def _init(runner: Runner) -> int:
             raise _Abort(f"`{' '.join(argv)}` failed: {done.stderr.decode(errors='replace').strip()[-300:]}")
         return json.loads(done.stdout or b"null")
 
+    written = 0
     try:
         projects = [p["projectId"] for p in sh_json("gcloud", "projects", "list", "--format=json") or []]
         chosen = _ask(
@@ -378,13 +379,23 @@ def _init(runner: Runner) -> int:
             print("no project selected (press Space to select, Enter to confirm); config unchanged", file=sys.stderr)
             return 1
         for project in chosen:
-            text = _init_project(project, path, text, existing, sh, sh_json)
+            new_text = _init_project(project, path, text, existing, sh, sh_json)
+            written += new_text != text
+            text = new_text
             existing = load_config(path) if text.strip() else None
     except _Abort as e:
         if e.args:
             print(e.args[0], file=sys.stderr)
             return 1
         print("aborted; config unchanged")
+        return 0
+    if written:
+        print(
+            f"\nconfig: {path}\n"
+            "You can edit it by hand (aliases, inject names, ports, confirm mode).\n"
+            "Then run `portward doctor [alias]` to validate it, and restart Claude Code:\n"
+            "the config is read once at start."
+        )
     return 0
 
 
@@ -428,8 +439,11 @@ def _init_project(project: str, path: Path, text: str, existing: Config | None, 
         for var, key in DEFAULT_INJECT.items()
         if (key.startswith("db.") and db) or (key == "api.url" and api and api["access"] == "read_write")
     }
-    if inject and _ask(questionary.confirm(f"Inject {', '.join(inject)} into run_script?", default=True)):
-        body["inject"] = inject
+    if inject:
+        if _ask(questionary.confirm(f"Inject {', '.join(inject)} into run_script?", default=True)):
+            body["inject"] = inject
+        else:
+            _print_inject_hint(alias, path)
     new_text = _write_alias(text, alias, body)
     candidate = path.with_suffix(".yaml.new")
     candidate.parent.mkdir(parents=True, exist_ok=True)
@@ -442,6 +456,17 @@ def _init_project(project: str, path: Path, text: str, existing: Config | None, 
     candidate.replace(path)
     print(f"wrote alias '{alias}' to {path}")
     return new_text
+
+
+def _print_inject_hint(alias: str, path: Path) -> None:
+    example = "\n".join(
+        f"      PROD_DB_{var}: db.{var.lower()}" for var in ("HOST", "PORT", "USER", "PASSWORD", "NAME")
+    )
+    print(
+        f"no inject variables set for '{alias}'. To add them (any names), edit {path} and add under '{alias}':\n"
+        f"    inject:\n{example}\n"
+        "valid values: db.host, db.port, db.user, db.password, db.name, api.url"
+    )
 
 
 def _pick_db(project: str, sh_json: Any) -> dict | None:

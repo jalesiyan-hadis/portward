@@ -124,6 +124,33 @@ def test_init_fails_loudly_on_empty_project_selection(h: Harness, monkeypatch, c
     assert not h.config_path.exists()
 
 
+PROD_ANSWERS = {
+    "projects": ["p1"],
+    "Cloud SQL instance": "p1:europe-west6:main",
+    "DB user": "ro",
+    "Database name": "app",
+    "Alias name": "prod",
+    "db.access": "read_only",
+    "Local DB port": "13307",
+}
+
+
+def test_init_declining_inject_explains_how_to_add_custom_names(h: Harness, monkeypatch, capsys) -> None:
+    run_init(h, monkeypatch, {**PROD_ANSWERS, "Inject": False})
+    out = capsys.readouterr().out
+    assert "no inject variables" in out
+    assert str(h.config_path) in out
+    assert load_config(h.config_path).envs["prod"].inject == {}
+
+
+def test_init_prints_closing_note_after_writing_an_alias(h: Harness, monkeypatch, capsys) -> None:
+    run_init(h, monkeypatch, PROD_ANSWERS)
+    out = capsys.readouterr().out
+    assert "no inject variables" not in out
+    assert "portward doctor" in out
+    assert "restart" in out
+
+
 class _TokenInfo(io.BytesIO):
     def __enter__(self) -> _TokenInfo:
         return self
