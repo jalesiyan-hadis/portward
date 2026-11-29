@@ -70,7 +70,7 @@ def build_server(
         try:
             yield call
         except PolicyError as e:
-            call["decision"], call["outcome"] = e.decision, f"refused: {e}"
+            call["decision"], call["outcome"] = e.decision, str(e)
             raise ToolError(mask(str(e))) from None
         except Exception as e:
             call["decision"], call["outcome"] = Decision.REFUSED_ERROR, f"error: {e}"

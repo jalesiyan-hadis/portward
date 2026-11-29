@@ -27,8 +27,10 @@ class Decision(StrEnum):
 
 
 class PolicyError(Exception):
+    """A refusal. Its message always starts with exactly one `refused: `, which the audit outcome keeps as is."""
+
     def __init__(self, decision: Decision, message: str) -> None:
-        super().__init__(message)
+        super().__init__(message if message.startswith("refused: ") else f"refused: {message}")
         self.decision = decision
 
 

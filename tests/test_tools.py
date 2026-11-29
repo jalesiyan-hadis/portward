@@ -408,6 +408,31 @@ async def test_unconfirmed_prompt_refuses(h: Harness, protocol: str, mode: str, 
     assert h.runner.proxies() == []
 
 
+async def test_audit_outcome_of_a_refusal_has_one_refused_prefix(h: Harness) -> None:
+    h.prompter.mode = "decline"
+    h.write_config(
+        {
+            "test": {"db": db(free_port()), "confirm": "never"},
+            "gated": {"db": db(free_port(), instance="p:r:g"), "confirm": "once"},
+            "ro": {"api": api(free_port(), access="read_only"), "confirm": "never"},
+        }
+    )
+    async with h.client() as c:
+        calls = [
+            await c.call("query", env="test", sql="SELECT 1; SELECT 2"),
+            await c.call("query", env="nope", sql="SELECT 1"),
+            await c.call("http", env="ro", method="POST", path="/x"),
+            await c.call("query", env="gated", sql="SELECT 1"),
+        ]
+        status = await c.ok("status")
+    assert all(res.is_error for res in calls)
+    outcomes = [e["outcome"] for e in status["audit"] if e["tool"] in ("query", "http")]
+    assert len(outcomes) == 4
+    for outcome in outcomes:
+        assert outcome.startswith("refused: ")
+        assert "refused: refused:" not in outcome
+
+
 async def test_busy_local_port_reported(h: Harness) -> None:
     p = free_port()
     h.write_config({"test": {"db": db(p), "confirm": "never"}})

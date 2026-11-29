@@ -83,6 +83,9 @@ A context manager in `build_server`. It guarantees **one audit line per call**, 
 decision (`allowed`, `prompt_accepted`, `prompt_declined`, `refused_policy`, `refused_error`) and the outcome, and
 masks every resolved password in the detail, outcome and error text.
 
+- **Refusals** (`PolicyError`) keep their own decision and are stored as their message, which always starts with
+  exactly one `refused: `.
+
 ## Database path
 
 1. `tunnels.ensure_db(alias)` starts one `cloud-sql-proxy` **per Cloud SQL instance** on the configured fixed port,
