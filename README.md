@@ -152,6 +152,15 @@ GKE cluster, namespace, service and port. It offers `get-credentials` when the k
 alias, access modes, confirm mode, password reference, local ports and the inject map. The alias is appended to the
 config. Entering an existing alias name asks before replacing it, and every other alias is left byte-for-byte unchanged.
 
+- **Keys:** the project list is a multi-select. Type to filter, **Space** to tick (●), **Enter** to confirm. Enter
+  alone submits nothing.
+- **One alias per project:** init walks through each ticked project in turn, so ticking several projects creates
+  several aliases in one run.
+- **Adding more later:** run `portward init` again. New aliases are appended, and existing ones stay byte-identical
+  unless you reuse a name and confirm the replace.
+- **Aborting:** Esc or Ctrl-C at any prompt leaves the config unchanged.
+- **Before connecting Claude Code:** run `portward doctor` (all aliases) or `portward doctor <alias>` afterwards.
+
 ## `portward doctor [alias]`
 
 Prints PASS/FAIL per check, each FAIL with the command that fixes it:
