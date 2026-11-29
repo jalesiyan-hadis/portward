@@ -73,6 +73,8 @@ exception is the machine check in `doctor` (`kubectl version --client`), which t
 ### Everything is audited
 - Every tool call, including refusals, appends exactly one JSON line to `audit.jsonl`: aliases, tool, detail,
   decision and outcome.
+- `decision` is the gate's verdict (for example `prompt_accepted`, the record of what a human approved). An error
+  after it does not overwrite it; it shows up in `outcome` as `error: …`.
 - Child processes never inherit portward's stdin or stdout, and all tunnels are terminated when the server stops.
 
 ## What portward does not protect against

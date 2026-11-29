@@ -73,7 +73,9 @@ def build_server(
             call["decision"], call["outcome"] = e.decision, str(e)
             raise ToolError(mask(str(e))) from None
         except Exception as e:
-            call["decision"], call["outcome"] = Decision.REFUSED_ERROR, f"error: {e}"
+            if not call.get("settled"):  # after settle, keep the gate's verdict: approved, then failed
+                call["decision"] = Decision.REFUSED_ERROR
+            call["outcome"] = f"error: {e}"
             raise ToolError(mask(f"{type(e).__name__}: {e}" if not str(e) else str(e))) from None
         finally:
             audit.record(
@@ -85,6 +87,10 @@ def build_server(
                     "outcome": mask(str(call["outcome"])),
                 }
             )
+
+    def settle(call: dict, confirmation: Any, aliases: list[EnvAlias]) -> None:
+        call["decision"] = gate.settle(confirmation, aliases)
+        call["settled"] = True
 
     def lookup(name: str) -> EnvAlias:
         env = config.envs.get(name)
@@ -243,7 +249,7 @@ def build_server(
         Returns {columns, rows, row_count, truncated, affected_rows}; max_rows is capped at 5000."""
         async with audited("query", [env], sql) as call:
             aliases = check_query(env, sql)
-            call["decision"] = gate.settle(confirmation, aliases)
+            settle(call, confirmation, aliases)
             conn = await open_db(aliases[0], session_read_only=True)
             try:
                 result = await asyncio.to_thread(_execute, conn, sql, max(1, min(max_rows, MAX_ROWS_CAP)))
@@ -266,7 +272,7 @@ def build_server(
         Returns {exit_code, stdout, stderr}; output is trimmed to 20 KB per stream and passwords are masked."""
         async with audited("run_script", _names(env), shlex.join(command)) as call:
             aliases = check_run_script(env, command)
-            call["decision"] = gate.settle(confirmation, aliases)
+            settle(call, confirmation, aliases)
             child_env = dict(os.environ)
             for alias in aliases:
                 values: dict[str, str] = {}
@@ -306,7 +312,7 @@ def build_server(
         """Return a raw local port for the env's db or api. Refused on read-only envs and confirm: always."""
         async with audited("forward", [env], f"forward {target}") as call:
             (alias,) = check_forward_call(env, target)
-            call["decision"] = gate.settle(confirmation, [alias])
+            settle(call, confirmation, [alias])
             port = await (tunnels.ensure_db(alias) if target == "db" else tunnels.ensure_api(alias))
             call["outcome"] = f"port {port}"
             return {"host": "127.0.0.1", "port": port}
@@ -325,7 +331,7 @@ def build_server(
         method = method.upper()
         async with audited("http", [env], f"{method} {path}") as call:
             (alias,) = check_http(env, method, path)
-            call["decision"] = gate.settle(confirmation, [alias])
+            settle(call, confirmation, [alias])
             result = await api_request(alias, method, path, body, headers)
             call["outcome"] = f"HTTP {result['status']}"
             return result
@@ -341,7 +347,7 @@ def build_server(
         given, for every ready pod to run that tag), restart the API forward and poll health_path."""
         async with audited("wait_for_rollout", [env], f"rollout image={image or '*'}") as call:
             (alias,) = check_rollout(env)
-            call["decision"] = gate.settle(confirmation, [alias])
+            settle(call, confirmation, [alias])
             started = time.monotonic()
             try:
                 async with asyncio.timeout(timeout_s):

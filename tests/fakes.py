@@ -205,6 +205,7 @@ class FakeDb:
     columns: list[str] = field(default_factory=lambda: ["x"])
     rows: list[tuple] = field(default_factory=lambda: [(1,)])
     affected_rows: int = 0
+    error: Exception | None = None  # raised by every statement other than SHOW GRANTS and SET
     statements: list[str] = field(default_factory=list)
     connects: list[dict] = field(default_factory=list)
 
@@ -235,6 +236,8 @@ class FakeCursor:
     def execute(self, sql: str, args: Any = None) -> int:
         self.db.statements.append(sql)
         upper = sql.strip().upper()
+        if self.db.error is not None and not upper.startswith(("SHOW GRANTS", "SET")):
+            raise self.db.error
         if upper.startswith("SHOW GRANTS"):
             self.description = [("Grants for u@%",)]
             self._rows = [(g,) for g in self.db.grants]

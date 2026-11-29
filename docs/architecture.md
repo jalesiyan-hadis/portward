@@ -83,6 +83,11 @@ A context manager in `build_server`. It guarantees **one audit line per call**, 
 decision (`allowed`, `prompt_accepted`, `prompt_declined`, `refused_policy`, `refused_error`) and the outcome, and
 masks every resolved password in the detail, outcome and error text.
 
+- **`decision` is the gate's verdict; `outcome` is what happened.** Each tool body stores the `settle` result and
+  marks the call as settled (`call["settled"]`). An error after that keeps the decision and shows up in `outcome` as
+  `error: …`. So an accepted prompt followed by a MySQL error records `prompt_accepted` + `error: …`, and a
+  `confirm: never` call that fails records `allowed` + `error: …`.
+- **Errors before settling** (in a static check or the confirmation path) record `refused_error`.
 - **Refusals** (`PolicyError`) keep their own decision and are stored as their message, which always starts with
   exactly one `refused: `.
 

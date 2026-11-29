@@ -433,6 +433,31 @@ async def test_audit_outcome_of_a_refusal_has_one_refused_prefix(h: Harness) -> 
         assert "refused: refused:" not in outcome
 
 
+async def test_error_after_accepted_prompt_keeps_the_decision(hp: Harness) -> None:
+    hp.db.error = RuntimeError("(1142, 'SELECT command denied')")
+    hp.write_config({"test": {"db": db(free_port()), "confirm": "always"}})
+    async with hp.client() as c:
+        res = await c.call("query", env="test", sql="SELECT 1 AS x")
+        status = await c.ok("status")
+    assert res.is_error
+    assert "1142" in res.text
+    (entry,) = [e for e in status["audit"] if e["tool"] == "query"]
+    assert entry["decision"] == "prompt_accepted"
+    assert entry["outcome"].startswith("error: ")
+
+
+async def test_error_after_settle_without_prompt_records_allowed(h: Harness) -> None:
+    h.db.error = RuntimeError("(1142, 'SELECT command denied')")
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    async with h.client() as c:
+        res = await c.call("query", env="test", sql="SELECT 1 AS x")
+        status = await c.ok("status")
+    assert res.is_error
+    (entry,) = [e for e in status["audit"] if e["tool"] == "query"]
+    assert entry["decision"] == "allowed"
+    assert entry["outcome"].startswith("error: ")
+
+
 async def test_busy_local_port_reported(h: Harness) -> None:
     p = free_port()
     h.write_config({"test": {"db": db(p), "confirm": "never"}})
