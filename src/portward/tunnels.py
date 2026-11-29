@@ -65,6 +65,18 @@ class TunnelError(RuntimeError):
     """A tunnel could not be started or kept up."""
 
 
+@dataclass(frozen=True)
+class TemporaryTunnel:
+    """A tunnel yielded by `temporary_db`: its port, and the process's stderr for diagnostics."""
+
+    port: int
+    proc: Process
+
+    @property
+    def stderr_tail(self) -> str:
+        return self.proc.stderr_tail
+
+
 # --- real runner ---------------------------------------------------------------------------------
 
 
@@ -240,19 +252,21 @@ class Tunnels:
             await self._stop(t)
         return await self.ensure_api(alias)
 
-    def temporary_db(self, alias: EnvAlias) -> contextlib.AbstractAsyncContextManager[int]:
+    def temporary_db(self, alias: EnvAlias) -> contextlib.AbstractAsyncContextManager[TemporaryTunnel]:
         return self._temporary(lambda port: proxy_argv(_need(alias, "db").db.instance, port))
 
-    def temporary_api(self, alias: EnvAlias) -> contextlib.AbstractAsyncContextManager[int]:
-        return self._temporary(lambda port: forward_argv(_need(alias, "api").api, port))
+    @contextlib.asynccontextmanager
+    async def temporary_api(self, alias: EnvAlias) -> AsyncIterator[int]:
+        async with self._temporary(lambda port: forward_argv(_need(alias, "api").api, port)) as tunnel:
+            yield tunnel.port
 
     @contextlib.asynccontextmanager
-    async def _temporary(self, argv_for: Callable[[int], list[str]]) -> AsyncIterator[int]:
+    async def _temporary(self, argv_for: Callable[[int], list[str]]) -> AsyncIterator[TemporaryTunnel]:
         """A tunnel on an OS-assigned port that lives only inside the `async with` block."""
         port = free_port()
         proc = await self._start(argv_for(port), port)
         try:
-            yield port
+            yield TemporaryTunnel(port, proc)
         finally:
             await _terminate(proc)
 

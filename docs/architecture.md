@@ -136,7 +136,8 @@ Every kubectl command line is built by `tunnels.kubectl(api, …)`, which always
 - `serve`: loads the config **once**, prunes the audit log to 30 days, runs `build_server(...).run_stdio_async()`,
   and closes all tunnels when stdio ends or on SIGINT/SIGTERM.
 - `doctor`: independent PASS/FAIL checks. It uses `temporary_db` / `temporary_api`, so it works while `serve` is
-  running.
+  running. `temporary_db` yields a `TemporaryTunnel` (`port` and the proxy's `stderr_tail`), so the handshake check
+  can quote the proxy's own error. A failed handshake is retried once with a fresh proxy.
 - `init`: a questionary walk-through. `_write_alias` appends the new alias or replaces only that alias's block. The
   candidate file is validated with `load_config` before it replaces the real one.
 - `log`: reads `audit.jsonl`.

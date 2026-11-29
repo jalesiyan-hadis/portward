@@ -190,12 +190,17 @@ config. Entering an existing alias name asks before replacing it, and every othe
 
 ## `portward doctor [alias]`
 
-Prints PASS/FAIL per check, each FAIL with the command that fixes it:
+Prints PASS/FAIL per check, each FAIL with a fix hint:
 - `gcloud`, `kubectl` and `cloud-sql-proxy` 2.x are on PATH.
 - ADC credentials are present. It prints the ADC account, which can differ from your active gcloud account.
 - Per alias:
   - the config is valid
-  - a proxy handshake to the instance succeeds (reads the MySQL greeting; no credentials used)
+  - a proxy handshake to the instance succeeds (reads the MySQL greeting; no credentials used). A failure is retried
+    once after about 2 s, because it is often temporary. If both attempts fail, doctor shows the last lines of the
+    proxy's stderr, which name the real cause, and lists the possible causes (missing `roles/cloudsql.client` for the
+    ADC account, expired ADC, Cloud SQL Admin API disabled, a private-IP-only instance off the VPC, a wrong connection
+    name, a temporary issue). It suggests re-running doctor, then running `cloud-sql-proxy --port 0 <instance>` by
+    hand to read the full error.
   - the password reference resolves (the value is never printed)
   - the kube context and the service exist
   - the health path answers
@@ -207,7 +212,7 @@ Prints PASS/FAIL per check, each FAIL with the command that fixes it:
 |---|---|
 | `portward serve` | Run the MCP server over stdio. |
 | `portward init` | Interactively add an alias. Existing aliases are left untouched. |
-| `portward doctor [alias]` | Pass/fail checks, each with a fix command. |
+| `portward doctor [alias]` | Pass/fail checks, each FAIL with a fix hint. |
 | `portward log [--alias A] [--since 1d]` | Print audit entries. |
 
 ## Development

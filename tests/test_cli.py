@@ -11,6 +11,7 @@ import pytest
 import questionary
 from conftest import Harness, db, free_port
 
+from portward import cli
 from portward.cli import main
 from portward.config import load_config
 
@@ -168,6 +169,7 @@ def run_doctor(h: Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     h.runner.script(["kubectl", "version"], (0, "Client Version: v1.31.0"))
     h.runner.script(["cloud-sql-proxy", "--version"], (0, "cloud-sql-proxy version 2.14.0"))
     h.runner.script(["application-default", "print-access-token"], (0, "ya29.token"))
+    monkeypatch.setattr(cli, "HANDSHAKE_RETRY_S", 0)
     code = main(["doctor"], runner=h.runner, connect_db=h.db)
     return code, capsys.readouterr().out
 
@@ -184,7 +186,20 @@ def test_doctor_reports_missing_proxy_with_install_hint(h: Harness, monkeypatch,
 def test_doctor_reports_adc_account_without_sql_access(h: Harness, monkeypatch, capsys) -> None:
     h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
     h.runner.proxy_greets = False
+    h.runner.proxy_stderr = "failed to connect to instance: config error: googleapi: Error 403: NOT_AUTHORIZED"
     code, out = run_doctor(h, monkeypatch, capsys)
     assert code != 0
+    assert [ln for ln in out.splitlines() if "Cloud SQL" in ln and "FAIL" in ln]
+    assert "Error 403: NOT_AUTHORIZED" in out
     assert "dev@example.com" in out
     assert "roles/cloudsql.client" in out
+    assert "add-iam-policy-binding" not in out
+    assert len(h.runner.proxies()) == 2
+
+
+def test_doctor_handshake_passes_on_retry(h: Harness, monkeypatch, capsys) -> None:
+    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    h.runner.mute_proxies = 1
+    code, out = run_doctor(h, monkeypatch, capsys)
+    assert code == 0, out
+    assert [ln for ln in out.splitlines() if "Cloud SQL" in ln and "PASS" in ln and "retry" in ln]

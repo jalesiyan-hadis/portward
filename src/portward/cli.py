@@ -34,8 +34,9 @@ from portward.config import (
 )
 from portward.policy import PolicyError, verify_read_only_grants
 from portward.secrets import SecretError, resolve_secret
-from portward.tunnels import AsyncioRunner, Completed, Runner, TunnelError, Tunnels, kubectl
+from portward.tunnels import AsyncioRunner, Completed, Runner, TemporaryTunnel, TunnelError, Tunnels, kubectl
 
+HANDSHAKE_RETRY_S = 2.0
 PROXY_INSTALL = "brew install cloud-sql-proxy  (or https://cloud.google.com/sql/docs/mysql/sql-proxy#install)"
 TOOLS = {
     "gcloud": (["gcloud", "--version"], "https://cloud.google.com/sdk/docs/install"),
@@ -229,8 +230,7 @@ async def _check_env(
     label = f"env '{env.name}'"
     if env.db:
         db = env.db
-        project = db.instance.split(":")[0]
-        reachable = await _check_handshake(report, env, tunnels, account, project)
+        reachable = await _check_handshake(report, env, tunnels, account)
         try:
             password = await resolve_secret(db.password, runner)
             report.check(f"{label} password", True, f"{db.password} resolves")
@@ -243,28 +243,60 @@ async def _check_env(
         await _check_api(report, env, tunnels, runner)
 
 
-async def _check_handshake(report: _Report, env: EnvAlias, tunnels: Tunnels, account: str, project: str) -> bool:
+async def _check_handshake(report: _Report, env: EnvAlias, tunnels: Tunnels, account: str) -> bool:
+    """Retry once: a first failure is often temporary. On a final failure, show evidence and causes, assert none."""
     name = f"env '{env.name}' Cloud SQL {env.db.instance}"
+    detail, stderr = await _try_handshake(env, tunnels)
+    retried = detail is not None
+    if retried:
+        await asyncio.sleep(HANDSHAKE_RETRY_S)
+        detail, stderr = await _try_handshake(env, tunnels)
+    if detail is None:
+        return report.check(name, True, "proxy handshake OK" + (" (passed on retry)" if retried else ""))
+    causes = [
+        f"the ADC account {account} lacks roles/cloudsql.client for this instance",
+        "expired ADC (gcloud auth application-default login)",
+        "the Cloud SQL Admin API is disabled",
+        "a private-IP-only instance and this machine is off the VPC",
+        "a wrong instance connection name",
+        "a temporary network or start-up issue",
+    ]
+    evidence = (
+        "\n       proxy stderr:" + "".join(f"\n         {line}" for line in stderr.splitlines()) if stderr else ""
+    )
+    return report.check(
+        name,
+        False,
+        f"{detail} (failed twice){evidence}\n       possible causes:" + "".join(f"\n         - {c}" for c in causes),
+        f"re-run `portward doctor {env.name}`; if it still fails, run "
+        f"`cloud-sql-proxy --port 0 {env.db.instance}` by hand to read the full error",
+    )
+
+
+async def _try_handshake(env: EnvAlias, tunnels: Tunnels) -> tuple[str | None, str]:
+    """One handshake through a fresh temporary proxy: (None, "") on success, else (what failed, proxy stderr)."""
+    tunnel: TemporaryTunnel | None = None
+    greeting = b""
     try:
-        async with tunnels.temporary_db(env) as port:
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        async with tunnels.temporary_db(env) as tunnel:
+            reader, writer = await asyncio.open_connection("127.0.0.1", tunnel.port)
             try:
                 greeting = await asyncio.wait_for(reader.read(64), 15)
             finally:
                 writer.close()
     except (TunnelError, OSError, TimeoutError) as e:
-        greeting = b""
-        detail = str(e)
+        detail = str(e) or type(e).__name__
     else:
+        if len(greeting) > 4 and greeting[4] == 10:
+            return None, ""
         detail = "no MySQL greeting through the proxy"
-    if len(greeting) > 4 and greeting[4] == 10:
-        return report.check(name, True, "proxy handshake OK")
-    return report.check(
-        name,
-        False,
-        f"{detail}; ADC account {account} lacks access to this instance (needs roles/cloudsql.client)",
-        f"gcloud projects add-iam-policy-binding {project} --member=user:{account} --role=roles/cloudsql.client",
-    )
+    # Read after the proxy has exited, so its stderr is fully drained. A TunnelError already quotes it.
+    stderr = "" if tunnel is None else _tail(tunnel.stderr_tail)
+    return detail, stderr
+
+
+def _tail(text: str, lines: int = 5, limit: int = 500) -> str:
+    return "\n".join(text.strip().splitlines()[-lines:])[-limit:]
 
 
 async def _check_grants(
@@ -273,11 +305,16 @@ async def _check_grants(
     name = f"env '{env.name}' read-only grants"
     db = env.db
     try:
-        async with tunnels.temporary_db(env) as port:
+        async with tunnels.temporary_db(env) as tunnel:
 
             def check() -> None:
                 conn = connect_db(
-                    host="127.0.0.1", port=port, user=db.user, password=password, database=db.name, connect_timeout=15
+                    host="127.0.0.1",
+                    port=tunnel.port,
+                    user=db.user,
+                    password=password,
+                    database=db.name,
+                    connect_timeout=15,
                 )
                 try:
                     verify_read_only_grants(conn)

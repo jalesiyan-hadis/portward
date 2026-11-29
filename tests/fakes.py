@@ -91,6 +91,8 @@ class FakeRunner:
         self.http_requests: list[tuple[str, str, bytes]] = []
         self.missing: set[str] = set()
         self.proxy_greets = True
+        self.mute_proxies = 0  # the first N spawned proxies accept connections but never greet
+        self.proxy_stderr = ""  # stderr every spawned proxy reports
 
     def script(self, tokens: Sequence[str], result: Any) -> None:
         self.scripts.insert(0, (list(tokens), result))
@@ -133,7 +135,12 @@ class FakeRunner:
             raise FileNotFoundError(argv[0])
         if argv[0] == "cloud-sql-proxy":
             port = int(argv[argv.index("--port") + 1])
-            proc = await self._bind(argv, port, self._proxy_conn)
+            greets = self.proxy_greets and len(self.proxies()) >= self.mute_proxies
+
+            async def proxy_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                await self._proxy_conn(writer, greets)
+
+            proc = await self._bind(argv, port, proxy_conn, stderr=self.proxy_stderr)
         elif argv[0] == "kubectl" and "port-forward" in argv:
             port = int(argv[-1].split(":")[0])
             proc = await self._bind(argv, port, self._http_conn)
@@ -158,15 +165,15 @@ class FakeRunner:
         running[-1].crash()
 
     # internals ------------------------------------------------------------------------------
-    async def _bind(self, argv: list[str], port: int, handler) -> FakeProcess:
+    async def _bind(self, argv: list[str], port: int, handler, stderr: str = "") -> FakeProcess:
         try:
             server = await asyncio.start_server(handler, "127.0.0.1", port)
         except OSError:
             return FakeProcess(argv, None, exit_code=1, stderr=f"bind: address already in use :{port}")
-        return FakeProcess(argv, server)
+        return FakeProcess(argv, server, stderr=stderr)
 
-    async def _proxy_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self.proxy_greets:
+    async def _proxy_conn(self, writer: asyncio.StreamWriter, greets: bool) -> None:
+        if greets:
             writer.write(MYSQL_GREETING)
             await writer.drain()
         writer.close()
