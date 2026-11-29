@@ -457,7 +457,7 @@ def _pick_db(project: str, sh_json: Any) -> dict | None:
     )
     user_names = [u["name"] for u in users or []]
     user = _ask(questionary.select("DB user", choices=user_names, default=user_names[0] if user_names else None))
-    name = _ask(questionary.text("Database name"))
+    name = _ask(questionary.text("Default database name"))
     return {"instance": instance, "engine": "mysql", "name": name, "user": user}
 
 

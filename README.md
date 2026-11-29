@@ -68,7 +68,7 @@ envs:
     db:
       instance: "my-project:europe-west6:main"   # Cloud SQL connection name
       engine: mysql
-      name: app
+      name: app                                 # default database; others are reachable with db.table if granted
       user: claude-ro
       password: "keyring:portward/prod"         # or k8s:<ctx>/<ns>/<secret>/<key>, env:<VAR>
       port: 13306                               # fixed local port, unique across the file
@@ -145,6 +145,12 @@ Use database-level grants: `REVOKE ALL … ON *.*` fails under `partial_revokes`
 | `wait_for_rollout(env, image=None, timeout_s=1200)` | Waits for the Deployment behind the service and, optionally, for every ready pod to run `image`. Then restarts the forward and polls `health_path`. |
 | `status()` | Running proxies and forwards (port, pid, reconnects, last error) plus the last 20 audit entries. |
 
+**Which database `query` uses:** `db.name` is only the default database of each connection. What the user can read is
+decided by its grants, so other granted databases are reachable with qualified names (`other_db.table`).
+- Each `query` call opens a new connection, so `USE` does not persist between calls: use qualified names.
+- In `run_script`, `REMOTE_DB_NAME` (or whatever `db.name` is injected as) is this default database.
+- The default must be a database the user has grants on, or the connection fails.
+
 ## `portward init`
 
 An interactive walk-through: pick GCP projects, then per project a Cloud SQL instance, DB user and database, and/or a
@@ -159,6 +165,8 @@ config. Entering an existing alias name asks before replacing it, and every othe
 - **Adding more later:** run `portward init` again. New aliases are appended, and existing ones stay byte-identical
   unless you reuse a name and confirm the replace.
 - **Aborting:** Esc or Ctrl-C at any prompt leaves the config unchanged.
+- **Default database name:** the database question sets `db.name`, the default database only (see
+  [Tools](#tools)); other granted databases stay reachable with qualified names. Pick one the user has grants on.
 - **Before connecting Claude Code:** run `portward doctor` (all aliases) or `portward doctor <alias>` afterwards.
 
 ## `portward doctor [alias]`
