@@ -13,6 +13,51 @@ claude mcp add portward -- uvx portward serve
 Requires `gcloud`, `kubectl`, `cloud-sql-proxy` 2.x and Application Default Credentials
 (`gcloud auth application-default login`). Check with `portward doctor`.
 
+### Local / development install
+
+portward is not on PyPI yet, so the `uvx` line above does not work today. Install from a checkout instead:
+
+1. `uv tool install --editable <path-to-checkout>` puts `portward` on PATH (`~/.local/bin/portward`). Code edits take
+   effect without reinstalling.
+2. Run `portward init`, then `portward doctor <alias>`, **before** starting Claude Code. Without a config, `serve`
+   exits, and `claude mcp list` and `/mcp` show "Failed to connect".
+3. `claude mcp add portward --scope user -- ~/.local/bin/portward serve`. `--scope user` registers it for all your
+   projects; the default scope (`local`) registers it only for the current project.
+4. Restart Claude Code after any config change, because the config is read once at start. Check with `/mcp`.
+
+Uninstall with `claude mcp remove portward --scope user` and `uv tool uninstall portward`.
+
+### Allow the portward tools in Claude Code (required)
+
+In auto mode, Claude Code's permission classifier can block portward's tool calls ("Unauthorized Access") until you
+allow them. The rule `mcp__portward` allows all of portward's tools. Add it at **user scope**, which matches the
+user-scope MCP registration and so works in every project: run `/permissions`, add an allow rule and save it to user
+settings, or add it to `permissions.allow` in `~/.claude/settings.json`.
+
+This does not weaken portward's safety: the grants check, confirm prompts, refusals and audit still apply. To have
+Claude Code keep asking before some tools (for example `forward` or `run_script`), allow single tools instead, such
+as `mcp__portward__query` and `mcp__portward__http`.
+
+Next to it, add the deny rules recommended in
+[docs/security-model.md](docs/security-model.md#what-portward-does-not-protect-against), so the agent cannot go around
+portward with its own tools:
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp__portward"],
+    "deny": [
+      "Bash(kubectl port-forward *)",
+      "Bash(kubectl * port-forward *)",
+      "Bash(cloud-sql-proxy *)",
+      "Edit(~/.config/portward/**)"
+    ]
+  }
+}
+```
+
+`Edit(...)` rules also cover file writes. The middle wildcard catches `kubectl --context … port-forward …`.
+
 ## Config
 
 `~/.config/portward/config.yaml` (override with `PORTWARD_CONFIG`), created with `portward init` or by hand:
