@@ -43,6 +43,16 @@ envs:
       REMOTE_DB_USERNAME: db.user
       REMOTE_DB_PASSWORD: db.password
       REMOTE_DB_NAME: db.name
+  test:                                         # a test environment the agent may change
+    db:
+      instance: "my-test-project:europe-west6:main"
+      engine: mysql
+      name: app
+      user: app
+      password: "keyring:portward/test"
+      port: 13307                               # its own port
+      access: read_write
+    confirm: never
 ```
 
 The server reads the config once at start, so edits take effect only after the client restarts.
@@ -55,6 +65,9 @@ Full detail, including what portward does **not** protect against: [docs/securit
 - **Read-only DB**: every new connection runs `SHOW GRANTS`. Only `SELECT`, `USAGE` and `SHOW VIEW` pass.
   Any other privilege, `WITH GRANT OPTION`, or any granted role (such as `cloudsqlsuperuser`) is refused.
   `query` sessions also run `SET SESSION TRANSACTION READ ONLY`.
+- **Read-write DB** (`db.access: read_write`, for test environments): no grants check and no read-only session.
+  `query` runs any single statement, including DDL, and `run_script` children get the credentials. The default
+  confirm mode is `never`. For anything shared, such as staging, `confirm: once` is recommended.
 - **Read-only API**: only `GET` and `HEAD`. The forward exists only for the duration of the call.
 - **Prompts**: `confirm: once` or `always` asks through MCP elicitation, which needs an interactive Claude Code terminal.
   Only an explicit accept with `confirm = true` proceeds. Decline, cancel (Esc), or a client without elicitation
@@ -64,6 +77,8 @@ Full detail, including what portward does **not** protect against: [docs/securit
   `PORTWARD_STATE_DIR`). Lines older than 30 days are pruned. Secrets are never logged and are masked in output.
 
 ### Creating a read-only Cloud SQL user
+
+This applies only to `read_only` aliases; a `read_write` alias uses whatever user you give it.
 
 ```sql
 -- as an admin-capable user; a gcloud-created user starts with the cloudsqlsuperuser role
