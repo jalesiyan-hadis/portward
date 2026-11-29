@@ -420,7 +420,7 @@ def _init(runner: Runner) -> int:
             raise _Abort(f"`{' '.join(argv)}` failed: {done.stderr.decode(errors='replace').strip()[-300:]}")
         return json.loads(done.stdout or b"null")
 
-    written = 0
+    written: list[str] = []
     try:
         projects = [p["projectId"] for p in sh_json("gcloud", "projects", "list", "--format=json") or []]
         chosen = _ask(
@@ -435,37 +435,47 @@ def _init(runner: Runner) -> int:
             print("no project selected (press Space to select, Enter to confirm); config unchanged", file=sys.stderr)
             return 1
         for project in chosen:
-            new_text = _init_project(project, path, text, existing, sh, sh_json)
-            written += new_text != text
-            text = new_text
+            text, alias = _init_project(project, path, text, existing, sh, sh_json)
+            if alias:
+                written.append(alias)
             existing = load_config(path) if text.strip() else None
     except _Abort as e:
         if e.args:
             print(e.args[0], file=sys.stderr)
-            return 1
-        print("aborted; config unchanged")
-        return 0
+        if written:
+            print(f"aborted; {len(written)} alias(es) already written to {path} are kept: {', '.join(written)}")
+            _print_closing_note(path)
+        elif not e.args:
+            print("aborted; config unchanged")
+        return 1 if e.args else 0
     if written:
-        print(
-            f"\nconfig: {path}\n"
-            "You can edit it by hand (aliases, inject names, ports, confirm mode).\n"
-            "Then run `portward doctor [alias]` to validate it, and restart Claude Code:\n"
-            "the config is read once at start."
-        )
+        _print_closing_note(path)
     return 0
 
 
-def _init_project(project: str, path: Path, text: str, existing: Config | None, sh: Any, sh_json: Any) -> str:
+def _print_closing_note(path: Path) -> None:
+    print(
+        f"\nconfig: {path}\n"
+        "You can edit it by hand (aliases, inject names, ports, confirm mode).\n"
+        "Then run `portward doctor [alias]` to validate it, and restart Claude Code:\n"
+        "the config is read once at start."
+    )
+
+
+def _init_project(
+    project: str, path: Path, text: str, existing: Config | None, sh: Any, sh_json: Any
+) -> tuple[str, str | None]:
+    """Walk one project; returns the config text and the alias written (None if nothing was written)."""
     db = _pick_db(project, sh_json)
     api = _pick_api(project, sh, sh_json)
     if not db and not api:
         print(f"{project}: nothing selected, skipped")
-        return text
+        return text, None
     alias = _ask(questionary.text("Alias name", default=project))
     replace_question = f"Alias '{alias}' already exists. Replace it?"
     if existing and alias in existing.envs and not _ask(questionary.confirm(replace_question, default=False)):
         print(f"kept existing alias '{alias}'")
-        return text
+        return text, None
     used = _used_ports(existing, exclude=alias)
     for kind, resource in (("db", db), ("api", api)):
         if resource:
@@ -511,7 +521,7 @@ def _init_project(project: str, path: Path, text: str, existing: Config | None, 
         raise
     candidate.replace(path)
     print(f"wrote alias '{alias}' to {path}")
-    return new_text
+    return new_text, alias
 
 
 def _print_inject_hint(alias: str, path: Path) -> None:

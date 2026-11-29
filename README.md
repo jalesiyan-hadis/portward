@@ -228,7 +228,8 @@ config. Entering an existing alias name asks before replacing it, and every othe
   several aliases in one run.
 - **Adding more later:** run `portward init` again. New aliases are appended, and existing ones stay byte-identical
   unless you reuse a name and confirm the replace.
-- **Aborting:** Esc or Ctrl-C at any prompt leaves the config unchanged.
+- **Aborting:** Esc or Ctrl-C at any prompt keeps the config as it was before that project. Aliases already written
+  for earlier projects in the same run are kept, and init names them.
 - **Default database name:** the database question sets `db.name`, the default database only (see
   [Tools](#tools)); other granted databases stay reachable with qualified names. Pick one the user has grants on.
 - **Inject names:** init offers only the default `REMOTE_DB_*` names (yes) or none (no). Answering no prints how

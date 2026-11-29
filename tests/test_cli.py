@@ -15,6 +15,8 @@ from portward import cli
 from portward.cli import main
 from portward.config import load_config
 
+ABORT = object()  # a scripted answer that aborts the prompt, as Esc or Ctrl-C does
+
 
 class ScriptedQuestions:
     """Answers questionary prompts by message substring; falls back to the prompt's default."""
@@ -30,7 +32,9 @@ class ScriptedQuestions:
     def _prompt(self, message: str, *args: Any, default: Any = None, **kwargs: Any) -> Any:
         self.asked.append(message)
         answer = next((v for k, v in self.answers.items() if k.lower() in message.lower()), default)
-        if answer is None and kwargs.get("choices"):
+        if answer is ABORT:
+            answer = None
+        elif answer is None and kwargs.get("choices"):
             raise AssertionError(f"no scripted answer for {message!r}")
 
         class _Question:
@@ -150,6 +154,34 @@ def test_init_prints_closing_note_after_writing_an_alias(h: Harness, monkeypatch
     assert "no inject variables" not in out
     assert "portward doctor" in out
     assert "restart" in out
+
+
+@pytest.mark.parametrize("how", ["user", "error"])
+def test_init_abort_after_a_written_alias_reports_it_kept(h: Harness, monkeypatch, capsys, how: str) -> None:
+    monkeypatch.setenv("PORTWARD_CONFIG", str(h.config_path))
+    script_gcloud_inventory(h)
+    h.runner.script(["projects", "list"], (0, json.dumps([{"projectId": "p1"}, {"projectId": "p2"}])))
+    answers = {**PROD_ANSWERS, "projects": ["p1", "p2"]}
+    if how == "user":
+        answers = {"instance in p2": ABORT, **answers}
+    else:
+        h.runner.script(["sql", "instances", "list", "p2"], (1, ""))
+    ScriptedQuestions(answers).install(monkeypatch)
+    code = main(["init"], runner=h.runner, connect_db=h.db)
+    out = capsys.readouterr().out
+    assert code == (0 if how == "user" else 1)
+    assert set(load_config(h.config_path).envs) == {"prod"}
+    assert "config unchanged" not in out
+    assert "kept: prod" in out
+    assert "portward doctor" in out
+    assert "restart" in out
+
+
+def test_init_abort_before_writing_leaves_config_unchanged(h: Harness, monkeypatch, capsys) -> None:
+    h.config_path.write_text(EXISTING)
+    run_init(h, monkeypatch, {**PROD_ANSWERS, "Cloud SQL instance": ABORT})
+    assert h.config_path.read_text() == EXISTING
+    assert "config unchanged" in capsys.readouterr().out
 
 
 class _TokenInfo(io.BytesIO):
