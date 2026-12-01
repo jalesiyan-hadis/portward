@@ -2,6 +2,7 @@
 
 - DB: one `cloud-sql-proxy` per Cloud SQL instance, started on first use.
 - API: one supervised `kubectl port-forward --context …` per alias, restarted with backoff when it exits.
+- Both close after `idle_timeout_s` without a call holding them (not when handed out by `forward`).
 - Temporary tunnels live only for one call: read-only HTTP and `doctor` checks.
 """
 
@@ -199,9 +200,10 @@ class _Tunnel:
     reconnects: int = 0
     last_error: str | None = None
     closing: bool = False
-    forwarded: bool = False  # its port was handed out by `forward`
+    forwarded: bool = False  # its port was handed out by `forward`, so the idle timeout never closes it
     users: int = 0  # tool calls holding it right now
     supervisor: asyncio.Task | None = None
+    reaper: asyncio.Task | None = None
     ready: asyncio.Event = field(default_factory=asyncio.Event)
 
     @property
@@ -216,11 +218,13 @@ class _PortTaken(Exception):
 class Tunnels:
     """This server's tunnels, each on an OS-assigned port, so several servers (sessions) never compete.
 
-    A tool call holds a tunnel through `use_db` / `use_api`; `status()` shows how many calls hold it.
+    A tool call holds a tunnel through `use_db` / `use_api`. Once no call holds it for `idle_timeout_s`,
+    the tunnel is closed and the next call reopens it. Tunnels handed out by `forward` stay open.
     """
 
-    def __init__(self, runner: Runner) -> None:
+    def __init__(self, runner: Runner, *, idle_timeout_s: float = 0) -> None:
         self.runner = runner
+        self.idle_timeout_s = idle_timeout_s
         self._db: dict[str, _Tunnel] = {}  # by Cloud SQL instance
         self._api: dict[str, _Tunnel] = {}  # by alias
         self._lock = asyncio.Lock()
@@ -244,7 +248,7 @@ class Tunnels:
             self._release(t)
 
     async def forward(self, alias: EnvAlias, target: str) -> int:
-        """A port for the caller to use directly."""
+        """A port for the caller to use directly; that tunnel is exempt from the idle timeout."""
         t = await (self._hold_db(alias, forwarded=True) if target == "db" else self._hold_api(alias, forwarded=True))
         self._release(t)
         return t.port
@@ -351,9 +355,24 @@ class Tunnels:
     def _hold(self, t: _Tunnel, forwarded: bool) -> None:
         t.users += 1
         t.forwarded |= forwarded
+        if t.reaper is not None:
+            t.reaper.cancel()
+            t.reaper = None
 
     def _release(self, t: _Tunnel) -> None:
         t.users -= 1
+        if t.users == 0 and not t.forwarded and not t.closing and self.idle_timeout_s > 0:
+            t.reaper = asyncio.ensure_future(self._reap(t))
+
+    async def _reap(self, t: _Tunnel) -> None:
+        await asyncio.sleep(self.idle_timeout_s)
+        async with self._lock:
+            registry = self._db if t.kind == "db" else self._api
+            if t.users or t.forwarded or registry.get(t.key) is not t:
+                return
+            del registry[t.key]
+            t.reaper = None
+        await self._stop(t)
 
     def _move(self, t: _Tunnel, port: int) -> None:
         if port != t.port:
@@ -434,6 +453,8 @@ class Tunnels:
         await _terminate(t.proc)
 
     async def _stop(self, t: _Tunnel) -> None:
+        if t.reaper is not None and t.reaper is not asyncio.current_task():
+            t.reaper.cancel()
         await self._halt(t)
 
 

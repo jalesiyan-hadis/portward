@@ -79,6 +79,8 @@ exception is the machine check in `doctor` (`kubectl version --client`), which t
 - Tunnels belong to one server (one Claude Code session) and run on OS-assigned ports. portward only connects through
   tunnels it started itself: it never reuses a listener another session or process opened. A port taken by
   something else between picking and binding is never trusted; the start is retried on a fresh port.
+- A tunnel no tool call has used for `idle_timeout` (default 10 minutes) is terminated, so an idle session doesn't
+  keep a proxy listening. Tunnels handed out by `forward` are the exception and live until the server stops.
 
 ## What portward does not protect against
 

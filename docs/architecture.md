@@ -94,7 +94,7 @@ masks every resolved password in the detail, outcome and error text.
 ## Database path
 
 1. `tunnels.use_db(alias)` holds one `cloud-sql-proxy` **per Cloud SQL instance** for the duration of the tool call,
-   starting it lazily on first use on an OS-assigned port (see [Tunnel ports](#tunnel-ports)).
+   starting it lazily on first use on an OS-assigned port (see [Tunnel ports and idle timeout](#tunnel-ports-and-idle-timeout)).
    Aliases on the same instance share it. A dead proxy is restarted on the next call.
 2. `password(alias)` resolves the reference once and caches it for the server's lifetime; the cached values feed
    `mask()`.
@@ -129,7 +129,7 @@ in its own session and kills the process group on timeout or cancellation.
 
 `_start` waits until the port accepts connections, or the process exits (reporting its stderr).
 
-## Tunnel ports
+## Tunnel ports and idle timeout
 
 Every Claude Code session runs its own `portward serve`, so tunnels belong to one server and never to a shared
 fixed port. That lets several sessions use the same alias at once.
@@ -141,8 +141,13 @@ fixed port. That lets several sessions use the same alias at once.
   by `_supervise`) and `restart_api` (after a rollout) all try the old port first, and fall back to a fresh one only
   when it is taken. `last_error` then says `restarted on port <new> because port <old> was taken`.
 - **Leases.** `use_db` / `use_api` are context managers. Each holds the tunnel (`users` + 1) under the lock that
-  also starts it. `query` and `http` hold it for one call, `run_script` until its child exits.
-- **`forward`.** `tunnels.forward` marks the tunnel `forwarded` and returns its port.
+  also starts it, so a tunnel can't be reaped between being started and being used. `query` and `http` hold it for
+  one call, `run_script` until its child exits.
+- **Idle timeout.** When `users` drops to 0, `_release` starts a reaper task that sleeps `idle_timeout_s` (the
+  config's `idle_timeout`, default 10 minutes, `0` = off). A new lease cancels it. If it wakes with the tunnel
+  still unused and still registered, it removes and stops the tunnel; the next call starts a new one.
+- **`forward`.** `tunnels.forward` marks the tunnel `forwarded`. Such a tunnel is never reaped, because portward
+  can't see whether the caller still uses the port. It lives until the server stops.
 - `status()` shows each tunnel's current `port`, `in_use` (the lease count) and `forwarded`.
 
 Every kubectl command line is built by `tunnels.kubectl(api, …)`, which always adds `--context`.
