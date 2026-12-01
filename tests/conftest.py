@@ -177,7 +177,7 @@ class Harness:
     @asynccontextmanager
     async def client(self, elicit_timeout_s: float = 5.0) -> AsyncIterator[Client]:
         config = load_config(self.config_path)
-        tunnels = Tunnels(self.runner)
+        tunnels = Tunnels(self.runner, idle_timeout_s=config.idle_timeout_s)
         audit = AuditLog(self.tmp_path / "state" / "audit.jsonl")
         server = build_server(config, tunnels, self.db, audit, elicit_timeout_s=elicit_timeout_s)
         callback = None if self.prompter.mode == "unsupported" else self.prompter

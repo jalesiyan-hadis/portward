@@ -496,7 +496,7 @@ async def test_port_taken_between_pick_and_bind_retries_on_fresh_port(h: Harness
     assert out["rows"] == [[1]]
 
 
-# --- several sessions --------------------------------------------------------
+# --- several sessions and idle tunnels --------------------------------------------------------
 
 
 async def test_two_sessions_use_the_same_alias_at_once(h: Harness) -> None:
@@ -511,6 +511,59 @@ async def test_two_sessions_use_the_same_alias_at_once(h: Harness) -> None:
     assert ha["status"] == hb["status"] == 200
     assert len({p.argv[2] for p in h.runner.proxies()}) == 2
     assert len({f.argv[-1] for f in h.runner.forwards()}) == 2
+
+
+async def wait_until(predicate, timeout_s: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.05)
+    return predicate()
+
+
+async def test_idle_tunnels_close_and_reopen_on_next_call(h: Harness) -> None:
+    h.write_config({"test": {"db": db(), "api": api(), "confirm": "never"}}, idle_timeout="1s")
+    h.runner.routes[("GET", "/health")] = (200, "ok")
+    async with h.client() as c:
+        await c.ok("query", env="test", sql="SELECT 1 AS x")
+        await c.ok("http", env="test", method="GET", path="/health")
+        (proxy,), (fwd,) = h.runner.proxies(), h.runner.forwards()
+        assert await wait_until(lambda: not proxy.running and not fwd.running)
+        assert (await c.ok("status"))["tunnels"] == []
+        await c.ok("query", env="test", sql="SELECT 1 AS x")
+    assert len(h.runner.proxies()) == 2
+
+
+async def test_tunnel_used_by_running_script_is_not_reaped(h: Harness) -> None:
+    h.write_config({"test": {"db": db(), "confirm": "never", "inject": DEFAULT_INJECT}}, idle_timeout="1s")
+
+    async def slow(call: RunCall) -> Completed:
+        await asyncio.sleep(1.6)
+        return Completed(0, b"done", b"")
+
+    h.runner.script(["slow"], slow)
+    async with h.client() as c:
+        script = asyncio.ensure_future(c.ok("run_script", env="test", command=["slow"]))
+        await asyncio.sleep(1.3)
+        (proxy,) = h.runner.proxies()
+        assert proxy.running
+        assert (await c.ok("status"))["tunnels"][0]["in_use"] == 1
+        await script
+        assert await wait_until(lambda: not proxy.running)
+
+
+async def test_forwarded_tunnel_is_never_reaped(h: Harness) -> None:
+    h.write_config({"test": {"db": db(), "confirm": "never"}}, idle_timeout="1s")
+    async with h.client() as c:
+        out = await c.ok("forward", env="test", target="db")
+        await c.ok("query", env="test", sql="SELECT 1 AS x")
+        await asyncio.sleep(1.5)
+        (proxy,) = h.runner.proxies()
+        assert proxy.running
+        ((entry,),) = [(await c.ok("status"))["tunnels"]]
+    assert entry["forwarded"] is True
+    assert entry["port"] == out["port"]
 
 
 @pytest.mark.parametrize("ref", ["k8s:ctx/ns/sec/KEY", "keyring:portward/prod", "env:PORTWARD_TEST_UNSET"])

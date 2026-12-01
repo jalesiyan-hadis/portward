@@ -6,6 +6,7 @@ The server loads this once at start; nothing in portward writes it except `portw
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,7 @@ import yaml
 ACCESS_MODES = ("read_only", "read_write")
 CONFIRM_MODES = ("never", "once", "always")
 SECRET_SCHEMES = ("k8s:", "keyring:", "env:")
+DEFAULT_IDLE_TIMEOUT_S = 600
 REMOVED_FIELDS = {"db.": "port", "api.": "local_port"}  # local ports are now assigned per session
 INJECT_KEYS = ("db.host", "db.port", "db.user", "db.password", "db.name", "api.url")
 DEFAULT_INJECT = {
@@ -68,6 +70,7 @@ class EnvAlias:
 @dataclass(frozen=True)
 class Config:
     envs: Mapping[str, EnvAlias]
+    idle_timeout_s: int = DEFAULT_IDLE_TIMEOUT_S  # 0: tunnels stay open until the server exits
 
 
 def default_config_path() -> Path:
@@ -83,13 +86,27 @@ def load_config(path: Path | None = None) -> Config:
         raise ConfigError(f"config not found at {path} (run `portward init`)") from e
     except yaml.YAMLError as e:
         raise ConfigError(f"{path}: invalid YAML: {e}") from e
-    if not isinstance(raw, dict) or set(raw) - {"envs"}:
-        raise ConfigError(f"{path}: the only top-level key allowed is 'envs'")
+    if not isinstance(raw, dict) or set(raw) - {"envs", "idle_timeout"}:
+        raise ConfigError(f"{path}: the only top-level keys allowed are 'envs' and 'idle_timeout'")
     envs_raw = raw.get("envs") or {}
     if not isinstance(envs_raw, dict):
         raise ConfigError(f"{path}: 'envs' must be a mapping of alias -> settings")
     envs = {str(name): _parse_alias(str(name), body) for name, body in envs_raw.items()}
-    return Config(envs=envs)
+    return Config(envs=envs, idle_timeout_s=_parse_idle_timeout(path, raw.get("idle_timeout")))
+
+
+def _parse_idle_timeout(path: Path, value: Any) -> int:
+    """'30s', '10m', '1h' or whole seconds; 0 turns the idle timeout off."""
+    if value is None:
+        return DEFAULT_IDLE_TIMEOUT_S
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    match = re.fullmatch(r"(\d+)([smh])", value.strip()) if isinstance(value, str) else None
+    if not match:
+        raise ConfigError(
+            f"{path}: idle_timeout must be a duration like 30s, 10m or 1h, or 0 to turn it off (got {value!r})"
+        )
+    return int(match.group(1)) * {"s": 1, "m": 60, "h": 3600}[match.group(2)]
 
 
 def dump_alias(name: str, body: Mapping[str, Any], indent: int = 2) -> str:

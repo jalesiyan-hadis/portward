@@ -63,6 +63,7 @@ portward with its own tools:
 `~/.config/portward/config.yaml` (override with `PORTWARD_CONFIG`), created with `portward init` or by hand:
 
 ```yaml
+idle_timeout: 10m                               # optional; see "Local ports" below
 envs:
   prod:
     db:
@@ -126,6 +127,10 @@ its tunnels on ports the OS assigns, so several sessions can use the same alias 
   `api.port`, the service port in the cluster, stays.
 - **`run_script`** injects the port in use as `db.port` / `api.url`, so scripts need no change.
 - **`forward`** returns that session's port, which differs between sessions and between restarts of Claude Code.
+- **`idle_timeout`** (top level, optional): a tunnel that no tool call has used for this long is closed and reopened on
+  the next call (about 1–2 s). `30s`, `10m`, `1h` or a number of seconds; `0` keeps tunnels open until the session
+  ends. Default `10m`. A tunnel stays open while a `run_script` that uses it is running, and tunnels handed out by
+  `forward` are never closed by the timeout.
 
 ## Safety model
 

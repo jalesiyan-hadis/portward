@@ -92,7 +92,7 @@ def _serve(runner: Runner, connect_db: Callable[..., Any]) -> int:
     audit.prune(30)
 
     async def run() -> None:
-        tunnels = Tunnels(runner)
+        tunnels = Tunnels(runner, idle_timeout_s=config.idle_timeout_s)
         server = build_server(config, tunnels, connect_db, audit)
         task = asyncio.current_task()
         loop = asyncio.get_running_loop()
