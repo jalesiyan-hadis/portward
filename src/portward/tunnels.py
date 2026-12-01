@@ -228,6 +228,8 @@ class Tunnels:
         self._db: dict[str, _Tunnel] = {}  # by Cloud SQL instance
         self._api: dict[str, _Tunnel] = {}  # by alias
         self._lock = asyncio.Lock()
+        self._reapers: set[asyncio.Task] = set()
+        self._closed = False
 
     @contextlib.asynccontextmanager
     async def use_db(self, alias: EnvAlias) -> AsyncIterator[int]:
@@ -262,13 +264,14 @@ class Tunnels:
             await self._halt(t)
             try:
                 proc, port = await self._start(t.argv_for, prefer=t.port)
-            except TunnelError:
+            except BaseException:  # failed or cancelled: drop it, so the next call starts a fresh forward
                 self._api.pop(alias.name, None)
                 raise
             t.proc, t.closing = proc, False
             self._move(t, port)
             t.ready.set()
             t.supervisor = asyncio.ensure_future(self._supervise(t))
+            self._arm(t)  # a lease released while it was halted could not start the idle timer
 
     def temporary_db(self, alias: EnvAlias) -> contextlib.AbstractAsyncContextManager[TemporaryTunnel]:
         return self._temporary(lambda port: proxy_argv(_need(alias, "db").db.instance, port))
@@ -304,10 +307,11 @@ class Tunnels:
         ]
 
     async def close(self) -> None:
+        self._closed = True
         tunnels = [*self._db.values(), *self._api.values()]
         self._db.clear()
         self._api.clear()
-        await asyncio.gather(*(self._stop(t) for t in tunnels), return_exceptions=True)
+        await asyncio.gather(*(self._stop(t) for t in tunnels), *self._reapers, return_exceptions=True)
 
     # internals -------------------------------------------------------------------------------
 
@@ -318,9 +322,11 @@ class Tunnels:
             return proxy_argv(db.instance, port)
 
         async with self._lock:
+            self._check_open()
             t = self._db.get(db.instance)
             if t is None:
                 proc, port = await self._start(argv_for)
+                self._check_open(proc)
                 t = self._db[db.instance] = _Tunnel("db", db.instance, [], port, argv_for, proc)
             elif not t.alive:
                 t.proc, port = await self._start(argv_for, prefer=t.port)
@@ -338,19 +344,30 @@ class Tunnels:
             return forward_argv(api, port)
 
         async with self._lock:
+            self._check_open()
             t = self._api.get(alias.name)
             if t is None:
                 proc, port = await self._start(argv_for)
+                self._check_open(proc)
                 t = self._api[alias.name] = _Tunnel("api", alias.name, [alias.name], port, argv_for, proc)
                 t.ready.set()
                 t.supervisor = asyncio.ensure_future(self._supervise(t))
             self._hold(t, forwarded)
         try:
             await asyncio.wait_for(t.ready.wait(), READY_TIMEOUT_S)
-        except TimeoutError:
+        except BaseException as e:  # a timeout, or the tool call was cancelled: give the lease back either way
             self._release(t)
-            raise TunnelError(f"api forward for '{alias.name}' is down: {t.last_error or 'restarting'}") from None
+            if isinstance(e, TimeoutError):
+                raise TunnelError(f"api forward for '{alias.name}' is down: {t.last_error or 'restarting'}") from None
+            raise
         return t
+
+    def _check_open(self, started: Process | None = None) -> None:
+        """Refuse new tunnels once `close()` ran; a process started meanwhile is stopped, not registered."""
+        if self._closed:
+            if started is not None:
+                started.terminate()
+            raise TunnelError("portward is shutting down")
 
     def _hold(self, t: _Tunnel, forwarded: bool) -> None:
         t.users += 1
@@ -361,17 +378,23 @@ class Tunnels:
 
     def _release(self, t: _Tunnel) -> None:
         t.users -= 1
-        if t.users == 0 and not t.forwarded and not t.closing and self.idle_timeout_s > 0:
+        self._arm(t)
+
+    def _arm(self, t: _Tunnel) -> None:
+        """Start the idle timer of an unused tunnel."""
+        if t.users == 0 and not t.forwarded and not t.closing and t.reaper is None and self.idle_timeout_s > 0:
             t.reaper = asyncio.ensure_future(self._reap(t))
+            self._reapers.add(t.reaper)
+            t.reaper.add_done_callback(self._reapers.discard)
 
     async def _reap(self, t: _Tunnel) -> None:
         await asyncio.sleep(self.idle_timeout_s)
         async with self._lock:
+            t.reaper = None
             registry = self._db if t.kind == "db" else self._api
             if t.users or t.forwarded or registry.get(t.key) is not t:
                 return
             del registry[t.key]
-            t.reaper = None
         await self._stop(t)
 
     def _move(self, t: _Tunnel, port: int) -> None:
@@ -399,6 +422,13 @@ class Tunnels:
             proc = await self.runner.spawn(argv)
         except FileNotFoundError:
             raise TunnelError(f"{argv[0]} not found on PATH (run `portward doctor`)") from None
+        try:
+            return await self._wait_ready(proc, argv, port)
+        except BaseException:  # not ready, or the caller was cancelled: never leave an untracked child behind
+            proc.terminate()
+            raise
+
+    async def _wait_ready(self, proc: Process, argv: list[str], port: int) -> Process:
         deadline = time.monotonic() + READY_TIMEOUT_S
         while True:
             if proc.returncode is not None:
