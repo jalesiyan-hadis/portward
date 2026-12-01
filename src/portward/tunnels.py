@@ -266,6 +266,8 @@ class Tunnels:
                 proc, port = await self._start(t.argv_for, prefer=t.port)
             except BaseException:  # failed or cancelled: drop it, so the next call starts a fresh forward
                 self._api.pop(alias.name, None)
+                if t.reaper is not None:
+                    t.reaper.cancel()
                 raise
             t.proc, t.closing = proc, False
             self._move(t, port)
@@ -444,6 +446,8 @@ class Tunnels:
                 await asyncio.sleep(0.1)
                 continue
             writer.close()
+            if proc.returncode is not None:  # what answered was another process on the port; report via the top
+                continue
             return proc
 
     async def _supervise(self, t: _Tunnel) -> None:

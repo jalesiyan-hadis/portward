@@ -76,9 +76,11 @@ exception is the machine check in `doctor` (`kubectl version --client`), which t
 - `decision` is the gate's verdict (for example `prompt_accepted`, the record of what a human approved). An error
   after it does not overwrite it; it shows up in `outcome` as `error: …`.
 - Child processes never inherit portward's stdin or stdout, and all tunnels are terminated when the server stops.
-- Tunnels belong to one server (one Claude Code session) and run on OS-assigned ports. portward only connects through
-  tunnels it started itself: it never reuses a listener another session or process opened. A port taken by
-  something else between picking and binding is never trusted; the start is retried on a fresh port.
+- Tunnels belong to one server (one Claude Code session) and run on OS-assigned ports. portward never sets out to
+  reuse a listener another session or process opened. When something else takes the picked port before the child
+  binds it, the child exits and the start is retried on a fresh port.
+  - **Limit:** readiness is a TCP connect. If the other process answers before the child has failed its bind, the
+    child's exit is noticed only on a later call. The window is small, because the OS hands out random free ports.
 - A tunnel no tool call has used for `idle_timeout` (default 10 minutes) is terminated, so an idle session doesn't
   keep a proxy listening. Tunnels handed out by `forward` are the exception and live until the server stops.
 
