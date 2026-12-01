@@ -27,7 +27,7 @@ portward imports.
 |---|---|---|
 | `config.py` | The config file: parsing, validation, the data model (`Config`, `EnvAlias`, `DbResource`, `ApiResource`, all frozen) | `load_config(path=None)`, `dump_alias()` |
 | `policy.py` | **Every safety rule.** Fails closed. | `Gate.ask` / `Gate.settle`, `verify_read_only_grants`, `check_single_statement`, `check_api_method`, `check_forward` |
-| `tunnels.py` | Child processes and tunnels | `Runner` protocol, `AsyncioRunner`, `Tunnels.ensure_db/ensure_api/restart_api/temporary_db/temporary_api/status/close` |
+| `tunnels.py` | Child processes and tunnels | `Runner` protocol, `AsyncioRunner`, `Tunnels.use_db/use_api/forward/restart_api/temporary_db/temporary_api/status/close` |
 | `secrets.py` | Resolving password references | `resolve_secret(ref, run)` |
 | `audit.py` | The append-only JSONL log | `AuditLog.record/read/tail/prune` |
 | `server.py` | Wiring: the MCP tools, the audit wrapper, masking, DB/HTTP calls | `build_server(config, tunnels, connect_db, audit)` |
@@ -56,7 +56,7 @@ sequenceDiagram
     C->>B: (retry) body runs once
     B->>B: enter audited()  — exactly one audit line, whatever happens
     B->>B: check_<tool> again, then gate.settle(confirmation) → raises on refuse/decline/cancel
-    B->>T: ensure_db / ensure_api / temporary_api, connect, SHOW GRANTS, run
+    B->>T: use_db / use_api / temporary_api, connect, SHOW GRANTS, run
     B-->>C: result (masked, trimmed) or ToolError
 ```
 
