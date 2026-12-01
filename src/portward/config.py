@@ -16,6 +16,7 @@ import yaml
 ACCESS_MODES = ("read_only", "read_write")
 CONFIRM_MODES = ("never", "once", "always")
 SECRET_SCHEMES = ("k8s:", "keyring:", "env:")
+REMOVED_FIELDS = {"db.": "port", "api.": "local_port"}  # local ports are now assigned per session
 INJECT_KEYS = ("db.host", "db.port", "db.user", "db.password", "db.name", "api.url")
 DEFAULT_INJECT = {
     "REMOTE_DB_HOST": "db.host",
@@ -38,7 +39,6 @@ class DbResource:
     name: str
     user: str
     password: str
-    port: int
     access: str
 
 
@@ -47,8 +47,7 @@ class ApiResource:
     context: str
     namespace: str
     service: str
-    port: int
-    local_port: int
+    port: int  # the service port in the cluster
     access: str
     health_path: str | None = None
 
@@ -90,7 +89,6 @@ def load_config(path: Path | None = None) -> Config:
     if not isinstance(envs_raw, dict):
         raise ConfigError(f"{path}: 'envs' must be a mapping of alias -> settings")
     envs = {str(name): _parse_alias(str(name), body) for name, body in envs_raw.items()}
-    _check_ports(envs)
     return Config(envs=envs)
 
 
@@ -108,6 +106,9 @@ class _Fields:
         if not isinstance(data, dict):
             raise ConfigError(f"env '{alias}': {prefix or 'settings'} must be a mapping")
         self.alias, self.prefix, self.data = alias, prefix, data
+        removed = REMOVED_FIELDS.get(prefix)
+        if removed in data:
+            raise self.err(removed, "is no longer used (ports are assigned per session); remove it")
 
     def err(self, key: str, msg: str) -> ConfigError:
         return ConfigError(f"env '{self.alias}': {self.prefix}{key} {msg}")
@@ -163,7 +164,6 @@ def _parse_db(alias: str, data: Any) -> DbResource:
         name=f.str("name"),
         user=f.str("user"),
         password=password,
-        port=f.port("port"),
         access=f.str("access", choices=ACCESS_MODES),
     )
 
@@ -178,7 +178,6 @@ def _parse_api(alias: str, data: Any) -> ApiResource:
         namespace=f.str("namespace"),
         service=f.str("service"),
         port=f.port("port"),
-        local_port=f.port("local_port"),
         access=f.str("access", choices=ACCESS_MODES),
         health_path=health,
     )
@@ -200,25 +199,3 @@ def _parse_inject(alias: str, data: Any, db: DbResource | None, api: ApiResource
             raise ConfigError(f"env '{alias}': inject '{var}' uses api.url but api.access is read_only")
         out[str(var)] = key
     return out
-
-
-def _check_ports(envs: Mapping[str, EnvAlias]) -> None:
-    owners: dict[int, tuple[str, str]] = {}  # port -> (alias, owner id)
-    instance_ports: dict[str, tuple[str, int]] = {}
-    for name, env in envs.items():
-        if env.db:
-            seen = instance_ports.setdefault(env.db.instance, (name, env.db.port))
-            if seen[1] != env.db.port:
-                raise ConfigError(
-                    f"env '{name}': db.port {env.db.port} differs from env '{seen[0]}' (port {seen[1]}) "
-                    f"on the same instance {env.db.instance}; aliases on one instance must share a port"
-                )
-            _claim(owners, env.db.port, name, f"db:{env.db.instance}")
-        if env.api:
-            _claim(owners, env.api.local_port, name, f"api:{name}")
-
-
-def _claim(owners: dict[int, tuple[str, str]], port: int, alias: str, owner: str) -> None:
-    prev = owners.setdefault(port, (alias, owner))
-    if prev[1] != owner:
-        raise ConfigError(f"env '{alias}' and env '{prev[0]}' both use local port {port}; local ports must be unique")

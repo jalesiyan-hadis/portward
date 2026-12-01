@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import questionary
-from conftest import Harness, db, free_port
+from conftest import Harness, db
 
 from portward import cli
 from portward.cli import main
@@ -63,7 +63,6 @@ envs:
       name: app
       user: u
       password: "env:PW_TEST"
-      port: 13306
       access: read_write   # trailing comment
     confirm: never
 """
@@ -80,7 +79,7 @@ def run_init(h: Harness, monkeypatch: pytest.MonkeyPatch, answers: dict[str, Any
 
 def test_init_appends_alias_leaving_existing_bytes(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     h.config_path.write_text(EXISTING)
-    run_init(
+    questions = run_init(
         h,
         monkeypatch,
         {
@@ -90,7 +89,6 @@ def test_init_appends_alias_leaving_existing_bytes(h: Harness, monkeypatch: pyte
             "Database name": "app",
             "Alias name": "prod",
             "db.access": "read_only",
-            "Local DB port": "13307",
         },
     )
     text = h.config_path.read_text()
@@ -98,7 +96,9 @@ def test_init_appends_alias_leaving_existing_bytes(h: Harness, monkeypatch: pyte
     config = load_config(h.config_path)
     assert set(config.envs) == {"test", "prod"}
     assert config.envs["prod"].db.instance == "p1:europe-west6:main"
-    assert config.envs["prod"].db.port == 13307
+    assert config.envs["prod"].db.user == "ro"
+    assert not any("local" in m.lower() and "port" in m.lower() for m in questions.asked)
+    assert "port:" not in text[len(EXISTING) :]
 
 
 def test_init_asks_before_replacing_existing_alias(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,7 +136,6 @@ PROD_ANSWERS = {
     "Database name": "app",
     "Alias name": "prod",
     "db.access": "read_only",
-    "Local DB port": "13307",
 }
 
 
@@ -207,7 +206,7 @@ def run_doctor(h: Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
 
 
 def test_doctor_reports_missing_proxy_with_install_hint(h: Harness, monkeypatch, capsys) -> None:
-    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    h.write_config({"test": {"db": db(), "confirm": "never"}})
     h.runner.missing.add("cloud-sql-proxy")
     code, out = run_doctor(h, monkeypatch, capsys)
     assert code != 0
@@ -216,7 +215,7 @@ def test_doctor_reports_missing_proxy_with_install_hint(h: Harness, monkeypatch,
 
 
 def test_doctor_reports_adc_account_without_sql_access(h: Harness, monkeypatch, capsys) -> None:
-    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    h.write_config({"test": {"db": db(), "confirm": "never"}})
     h.runner.proxy_greets = False
     h.runner.proxy_stderr = "failed to connect to instance: config error: googleapi: Error 403: NOT_AUTHORIZED"
     code, out = run_doctor(h, monkeypatch, capsys)
@@ -246,7 +245,7 @@ EXPANDED_SUPERUSER = (
     ],
 )
 def test_doctor_grants_hint_names_expanded_superuser_role(h: Harness, monkeypatch, capsys, grant, hint) -> None:
-    h.write_config({"prod": {"db": db(free_port(), access="read_only", user="ro"), "confirm": "once"}})
+    h.write_config({"prod": {"db": db(access="read_only", user="ro"), "confirm": "once"}})
     h.db.grants = ["GRANT USAGE ON *.* TO `ro`@`%`", grant]
     code, out = run_doctor(h, monkeypatch, capsys)
     assert code != 0
@@ -256,7 +255,7 @@ def test_doctor_grants_hint_names_expanded_superuser_role(h: Harness, monkeypatc
 
 
 def test_doctor_handshake_passes_on_retry(h: Harness, monkeypatch, capsys) -> None:
-    h.write_config({"test": {"db": db(free_port()), "confirm": "never"}})
+    h.write_config({"test": {"db": db(), "confirm": "never"}})
     h.runner.mute_proxies = 1
     code, out = run_doctor(h, monkeypatch, capsys)
     assert code == 0, out

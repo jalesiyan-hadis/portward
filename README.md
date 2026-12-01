@@ -71,14 +71,12 @@ envs:
       name: app                                 # default database; others are reachable with db.table if granted
       user: claude-ro
       password: "keyring:portward/prod"         # or k8s:<ctx>/<ns>/<secret>/<key>, env:<VAR>
-      port: 13306                               # fixed local port, unique across the file
       access: read_only
     api:
       context: gke_my-project_europe-west6_main # always passed as --context
       namespace: app
       service: web
-      port: 8080
-      local_port: 18080
+      port: 8080                                # the service port in the cluster
       health_path: /health
       access: read_only
     confirm: once                               # never | once | always
@@ -95,7 +93,6 @@ envs:
       name: app
       user: app
       password: "keyring:portward/test"
-      port: 13307                               # its own port
       access: read_write
     confirm: never
 ```
@@ -118,6 +115,17 @@ envs:
 
 The server reads the config once at start, so edits take effect only after the client restarts.
 No MCP tool writes the config.
+
+### Local ports
+
+There are no local ports to configure. Each Claude Code session runs its own `portward serve`, and each server opens
+its tunnels on ports the OS assigns, so several sessions can use the same alias at the same time.
+
+- **`db.port` and `api.local_port` are gone.** A config that still sets them fails to load with
+  `env 'x': db.port is no longer used (ports are assigned per session); remove it`. Delete those lines.
+  `api.port`, the service port in the cluster, stays.
+- **`run_script`** injects the port in use as `db.port` / `api.url`, so scripts need no change.
+- **`forward`** returns that session's port, which differs between sessions and between restarts of Claude Code.
 
 ## Safety model
 
@@ -204,10 +212,10 @@ prompts versus silent access.
 | `list_envs()` | Aliases, the resources each has, access per resource, and confirm mode. Never secrets. |
 | `query(env, sql, max_rows=500)` | One statement, 60 s timeout, at most 5000 rows. Returns `{columns, rows, row_count, truncated, affected_rows}`. |
 | `run_script(env, command, cwd=None, timeout_s=1800)` | Runs a local command with each alias's `inject` variables set. `env` may be a list. Output is trimmed to 20 KB per stream and passwords are masked. |
-| `forward(env, target)` | A raw `127.0.0.1` port for `db` or `api`. Refused on read-only aliases and under `confirm: always`. |
+| `forward(env, target)` | A raw `127.0.0.1` port for `db` or `api`, valid for this session. Refused on read-only aliases and under `confirm: always`. |
 | `http(env, method, path, body=None, headers=None)` | An API call through the forward. Returns `{status, headers, body}`. |
 | `wait_for_rollout(env, image=None, timeout_s=1200)` | Waits for the Deployment behind the service and, optionally, for every ready pod to run `image`. Then restarts the forward and polls `health_path`. |
-| `status()` | Running proxies and forwards (port, pid, reconnects, last error) plus the last 20 audit entries. |
+| `status()` | This session's proxies and forwards (port, pid, `in_use`, `forwarded`, reconnects, last error) plus the last 20 audit entries. |
 
 **Which database `query` uses:** `db.name` is only the default database of each connection. What the user can read is
 decided by its grants, so other granted databases are reachable with qualified names (`other_db.table`).
@@ -219,7 +227,7 @@ decided by its grants, so other granted databases are reachable with qualified n
 
 An interactive walk-through: pick GCP projects, then per project a Cloud SQL instance, DB user and database, and/or a
 GKE cluster, namespace, service and port. It offers `get-credentials` when the kube context is missing. Then enter the
-alias, access modes, confirm mode, password reference, local ports and the inject map. The alias is appended to the
+alias, access modes, confirm mode, password reference and the inject map. The alias is appended to the
 config. Entering an existing alias name asks before replacing it, and every other alias is left byte-for-byte unchanged.
 
 - **Keys:** the project list is a multi-select. Type to filter, **Space** to tick (●), **Enter** to confirm. Enter
@@ -234,7 +242,7 @@ config. Entering an existing alias name asks before replacing it, and every othe
   [Tools](#tools)); other granted databases stay reachable with qualified names. Pick one the user has grants on.
 - **Inject names:** init offers only the default `REMOTE_DB_*` names (yes) or none (no). Answering no prints how
   to add custom names by hand. Every run that wrote an alias ends with a note: the config file can be edited by hand
-  (aliases, `inject` names, ports, confirm mode); then run `portward doctor` and restart Claude Code.
+  (aliases, `inject` names, confirm mode); then run `portward doctor` and restart Claude Code.
 - **Before connecting Claude Code:** run `portward doctor` (all aliases) or `portward doctor <alias>` afterwards.
 
 ## `portward doctor [alias]`

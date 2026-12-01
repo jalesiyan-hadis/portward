@@ -36,7 +36,6 @@ def free_port() -> int:
 
 
 def db(
-    port: int,
     *,
     access: str = "read_write",
     instance: str = "p:r:i",
@@ -50,13 +49,11 @@ def db(
         "name": name,
         "user": user,
         "password": password,
-        "port": port,
         "access": access,
     }
 
 
 def api(
-    local_port: int,
     *,
     access: str = "read_write",
     context: str = "ctx-test",
@@ -70,7 +67,6 @@ def api(
         "namespace": namespace,
         "service": service,
         "port": port,
-        "local_port": local_port,
         "access": access,
     }
     if health_path:
@@ -174,8 +170,8 @@ class Harness:
     def config_path(self) -> Path:
         return self.tmp_path / "config.yaml"
 
-    def write_config(self, envs: dict) -> Path:
-        self.config_path.write_text(yaml.safe_dump({"envs": envs}, sort_keys=False))
+    def write_config(self, envs: dict, **top: Any) -> Path:
+        self.config_path.write_text(yaml.safe_dump({**top, "envs": envs}, sort_keys=False))
         return self.config_path
 
     @asynccontextmanager
@@ -190,6 +186,7 @@ class Harness:
                 yield Client(s)
         finally:
             await tunnels.close()
+            self.runner.release_thieves()
 
 
 @pytest.fixture
