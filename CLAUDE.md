@@ -43,8 +43,8 @@ against production**.
 - Fake only boundaries we don't own (`tests/fakes.py`): `FakeRunner` for processes (its spawned fakes bind real
   ports), `FakeDb` for MySQL, an in-memory keyring, the elicitation callback, and `urlopen` for tokeninfo.
 - Prompt scenarios run on both protocols through the `hp` fixture (`legacy` and `auto`).
-- Use free ports from `conftest.free_port()`, not fixed ones like 13306, because a real proxy may already be
-  running.
+- Tunnels pick OS-assigned ports, so tests never configure ports. To simulate another session or process taking
+  a port, use `FakeRunner.occupy(port)` or `steal_ports`.
 
 ## Docs
 
