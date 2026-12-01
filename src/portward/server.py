@@ -109,9 +109,8 @@ def build_server(
             secrets[ref] = await resolve_secret(ref, run)
         return secrets[ref]
 
-    async def open_db(env: EnvAlias, *, session_read_only: bool) -> Any:
-        """Connect through the proxy; on read_only aliases verify grants before anything else runs."""
-        port = await tunnels.ensure_db(env)
+    async def open_db(env: EnvAlias, port: int, *, session_read_only: bool) -> Any:
+        """Connect through the proxy on `port`; on read_only aliases verify grants before anything else runs."""
         pw = await password(env)
 
         def connect() -> Any:
@@ -165,7 +164,8 @@ def build_server(
         if env.api.access == "read_only":
             async with tunnels.temporary_api(env) as port:
                 return await http_call(port, method, path, body, headers)
-        return await http_call(await tunnels.ensure_api(env), method, path, body, headers)
+        async with tunnels.use_api(env) as port:
+            return await http_call(port, method, path, body, headers)
 
     # --- tools ---------------------------------------------------------------------------------
 
@@ -250,11 +250,12 @@ def build_server(
         async with audited("query", [env], sql) as call:
             aliases = check_query(env, sql)
             settle(call, confirmation, aliases)
-            conn = await open_db(aliases[0], session_read_only=True)
-            try:
-                result = await asyncio.to_thread(_execute, conn, sql, max(1, min(max_rows, MAX_ROWS_CAP)))
-            finally:
-                await asyncio.to_thread(conn.close)
+            async with tunnels.use_db(aliases[0]) as port:
+                conn = await open_db(aliases[0], port, session_read_only=True)
+                try:
+                    result = await asyncio.to_thread(_execute, conn, sql, max(1, min(max_rows, MAX_ROWS_CAP)))
+                finally:
+                    await asyncio.to_thread(conn.close)
             call["outcome"] = (
                 f"{result['row_count']} rows" if result["columns"] else f"{result['affected_rows']} affected"
             )
@@ -274,28 +275,30 @@ def build_server(
             aliases = check_run_script(env, command)
             settle(call, confirmation, aliases)
             child_env = dict(os.environ)
-            for alias in aliases:
-                values: dict[str, str] = {}
-                if alias.db:
-                    # Opening a connection verifies read-only grants before any child process exists.
-                    conn = await open_db(alias, session_read_only=False)
-                    await asyncio.to_thread(conn.close)
-                    values |= {
-                        "db.host": "127.0.0.1",
-                        "db.port": str(alias.db.port),
-                        "db.user": alias.db.user,
-                        "db.password": await password(alias),
-                        "db.name": alias.db.name,
-                    }
-                if alias.api and alias.api.access == "read_write":
-                    values["api.url"] = f"http://127.0.0.1:{await tunnels.ensure_api(alias)}"
-                child_env |= {var: values[key] for var, key in alias.inject.items()}
-            try:
-                done = await run.run(command, env=child_env, cwd=cwd, timeout=timeout_s)
-            except TimeoutError:
-                raise TimeoutError(f"command timed out after {timeout_s}s and was killed") from None
-            except FileNotFoundError:
-                raise FileNotFoundError(f"command not found: {command[0]}") from None
+            async with contextlib.AsyncExitStack() as held:  # the child's tunnels stay open until it exits
+                for alias in aliases:
+                    values: dict[str, str] = {}
+                    if alias.db:
+                        port = await held.enter_async_context(tunnels.use_db(alias))
+                        # Opening a connection verifies read-only grants before any child process exists.
+                        conn = await open_db(alias, port, session_read_only=False)
+                        await asyncio.to_thread(conn.close)
+                        values |= {
+                            "db.host": "127.0.0.1",
+                            "db.port": str(port),
+                            "db.user": alias.db.user,
+                            "db.password": await password(alias),
+                            "db.name": alias.db.name,
+                        }
+                    if alias.api and alias.api.access == "read_write":
+                        values["api.url"] = f"http://127.0.0.1:{await held.enter_async_context(tunnels.use_api(alias))}"
+                    child_env |= {var: values[key] for var, key in alias.inject.items()}
+                try:
+                    done = await run.run(command, env=child_env, cwd=cwd, timeout=timeout_s)
+                except TimeoutError:
+                    raise TimeoutError(f"command timed out after {timeout_s}s and was killed") from None
+                except FileNotFoundError:
+                    raise FileNotFoundError(f"command not found: {command[0]}") from None
             call["outcome"] = f"exit {done.exit_code}"
             return {
                 "exit_code": done.exit_code,
@@ -313,7 +316,7 @@ def build_server(
         async with audited("forward", [env], f"forward {target}") as call:
             (alias,) = check_forward_call(env, target)
             settle(call, confirmation, [alias])
-            port = await (tunnels.ensure_db(alias) if target == "db" else tunnels.ensure_api(alias))
+            port = await tunnels.forward(alias, target)
             call["outcome"] = f"port {port}"
             return {"host": "127.0.0.1", "port": port}
 

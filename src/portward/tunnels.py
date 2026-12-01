@@ -1,8 +1,8 @@
-"""Process boundary (Runner) and lazy, supervised tunnels.
+"""Process boundary (Runner) and lazy, supervised tunnels, each on an OS-assigned local port.
 
-- DB: one `cloud-sql-proxy` per Cloud SQL instance, on the configured port, started on first use.
+- DB: one `cloud-sql-proxy` per Cloud SQL instance, started on first use.
 - API: one supervised `kubectl port-forward --context …` per alias, restarted with backoff when it exits.
-- Temporary tunnels (OS-assigned port) live only for one call: read-only HTTP and `doctor` checks.
+- Temporary tunnels live only for one call: read-only HTTP and `doctor` checks.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ STOP_TIMEOUT_S = 3.0
 BACKOFF_START_S = 0.5
 BACKOFF_MAX_S = 30.0
 STABLE_AFTER_S = 60.0
+START_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -190,13 +191,16 @@ def free_port() -> int:
 @dataclass
 class _Tunnel:
     kind: str
+    key: str  # the Cloud SQL instance (db) or the alias (api)
     aliases: list[str]
     port: int
-    argv: list[str]
+    argv_for: Callable[[int], list[str]]
     proc: Process
     reconnects: int = 0
     last_error: str | None = None
     closing: bool = False
+    forwarded: bool = False  # its port was handed out by `forward`
+    users: int = 0  # tool calls holding it right now
     supervisor: asyncio.Task | None = None
     ready: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -205,52 +209,62 @@ class _Tunnel:
         return self.proc.returncode is None
 
 
+class _PortTaken(Exception):
+    """Another process bound the chosen port before our child did."""
+
+
 class Tunnels:
+    """This server's tunnels, each on an OS-assigned port, so several servers (sessions) never compete.
+
+    A tool call holds a tunnel through `use_db` / `use_api`; `status()` shows how many calls hold it.
+    """
+
     def __init__(self, runner: Runner) -> None:
         self.runner = runner
         self._db: dict[str, _Tunnel] = {}  # by Cloud SQL instance
         self._api: dict[str, _Tunnel] = {}  # by alias
         self._lock = asyncio.Lock()
 
-    async def ensure_db(self, alias: EnvAlias) -> int:
-        db = _need(alias, "db").db
-        async with self._lock:
-            t = self._db.get(db.instance)
-            if t is not None and t.alive:
-                if alias.name not in t.aliases:
-                    t.aliases.append(alias.name)
-                return t.port
-            argv = proxy_argv(db.instance, db.port)
-            proc = await self._start(argv, db.port)
-            aliases = t.aliases if t else [alias.name]
-            if alias.name not in aliases:
-                aliases.append(alias.name)
-            self._db[db.instance] = _Tunnel("db", aliases, db.port, argv, proc, reconnects=t.reconnects + 1 if t else 0)
-            return db.port
+    @contextlib.asynccontextmanager
+    async def use_db(self, alias: EnvAlias) -> AsyncIterator[int]:
+        """The local port of the alias's Cloud SQL proxy, kept open while the block runs."""
+        t = await self._hold_db(alias)
+        try:
+            yield t.port
+        finally:
+            self._release(t)
 
-    async def ensure_api(self, alias: EnvAlias) -> int:
-        api = _need(alias, "api").api
+    @contextlib.asynccontextmanager
+    async def use_api(self, alias: EnvAlias) -> AsyncIterator[int]:
+        """The local port of the alias's supervised port-forward, kept open while the block runs."""
+        t = await self._hold_api(alias)
+        try:
+            yield t.port
+        finally:
+            self._release(t)
+
+    async def forward(self, alias: EnvAlias, target: str) -> int:
+        """A port for the caller to use directly."""
+        t = await (self._hold_db(alias, forwarded=True) if target == "db" else self._hold_api(alias, forwarded=True))
+        self._release(t)
+        return t.port
+
+    async def restart_api(self, alias: EnvAlias) -> None:
+        """Restart the alias's forward (after a rollout) on the same port when it is still free."""
         async with self._lock:
             t = self._api.get(alias.name)
             if t is None:
-                argv = forward_argv(api, api.local_port)
-                t = _Tunnel("api", [alias.name], api.local_port, argv, await self._start(argv, api.local_port))
-                t.ready.set()
-                t.supervisor = asyncio.ensure_future(self._supervise(t))
-                self._api[alias.name] = t
-                return t.port
-        try:
-            await asyncio.wait_for(t.ready.wait(), READY_TIMEOUT_S)
-        except TimeoutError:
-            raise TunnelError(f"api forward for '{alias.name}' is down: {t.last_error or 'restarting'}") from None
-        return t.port
-
-    async def restart_api(self, alias: EnvAlias) -> int:
-        async with self._lock:
-            t = self._api.pop(alias.name, None)
-        if t is not None:
-            await self._stop(t)
-        return await self.ensure_api(alias)
+                return
+            await self._halt(t)
+            try:
+                proc, port = await self._start(t.argv_for, prefer=t.port)
+            except TunnelError:
+                self._api.pop(alias.name, None)
+                raise
+            t.proc, t.closing = proc, False
+            self._move(t, port)
+            t.ready.set()
+            t.supervisor = asyncio.ensure_future(self._supervise(t))
 
     def temporary_db(self, alias: EnvAlias) -> contextlib.AbstractAsyncContextManager[TemporaryTunnel]:
         return self._temporary(lambda port: proxy_argv(_need(alias, "db").db.instance, port))
@@ -262,9 +276,8 @@ class Tunnels:
 
     @contextlib.asynccontextmanager
     async def _temporary(self, argv_for: Callable[[int], list[str]]) -> AsyncIterator[TemporaryTunnel]:
-        """A tunnel on an OS-assigned port that lives only inside the `async with` block."""
-        port = free_port()
-        proc = await self._start(argv_for(port), port)
+        """A tunnel that lives only inside the `async with` block."""
+        proc, port = await self._start(argv_for)
         try:
             yield TemporaryTunnel(port, proc)
         finally:
@@ -278,6 +291,8 @@ class Tunnels:
                 "port": t.port,
                 "pid": t.proc.pid,
                 "running": t.alive,
+                "in_use": t.users,
+                "forwarded": t.forwarded,
                 "reconnects": t.reconnects,
                 "last_error": t.last_error,
             }
@@ -292,8 +307,75 @@ class Tunnels:
 
     # internals -------------------------------------------------------------------------------
 
-    async def _start(self, argv: list[str], port: int) -> Process:
-        await self._ensure_port_free(port)
+    async def _hold_db(self, alias: EnvAlias, *, forwarded: bool = False) -> _Tunnel:
+        db = _need(alias, "db").db
+
+        def argv_for(port: int) -> list[str]:
+            return proxy_argv(db.instance, port)
+
+        async with self._lock:
+            t = self._db.get(db.instance)
+            if t is None:
+                proc, port = await self._start(argv_for)
+                t = self._db[db.instance] = _Tunnel("db", db.instance, [], port, argv_for, proc)
+            elif not t.alive:
+                t.proc, port = await self._start(argv_for, prefer=t.port)
+                t.reconnects += 1
+                self._move(t, port)
+            if alias.name not in t.aliases:
+                t.aliases.append(alias.name)
+            self._hold(t, forwarded)
+            return t
+
+    async def _hold_api(self, alias: EnvAlias, *, forwarded: bool = False) -> _Tunnel:
+        api = _need(alias, "api").api
+
+        def argv_for(port: int) -> list[str]:
+            return forward_argv(api, port)
+
+        async with self._lock:
+            t = self._api.get(alias.name)
+            if t is None:
+                proc, port = await self._start(argv_for)
+                t = self._api[alias.name] = _Tunnel("api", alias.name, [alias.name], port, argv_for, proc)
+                t.ready.set()
+                t.supervisor = asyncio.ensure_future(self._supervise(t))
+            self._hold(t, forwarded)
+        try:
+            await asyncio.wait_for(t.ready.wait(), READY_TIMEOUT_S)
+        except TimeoutError:
+            self._release(t)
+            raise TunnelError(f"api forward for '{alias.name}' is down: {t.last_error or 'restarting'}") from None
+        return t
+
+    def _hold(self, t: _Tunnel, forwarded: bool) -> None:
+        t.users += 1
+        t.forwarded |= forwarded
+
+    def _release(self, t: _Tunnel) -> None:
+        t.users -= 1
+
+    def _move(self, t: _Tunnel, port: int) -> None:
+        if port != t.port:
+            t.last_error = f"restarted on port {port} because port {t.port} was taken"
+            t.port = port
+
+    async def _start(self, argv_for: Callable[[int], list[str]], prefer: int | None = None) -> tuple[Process, int]:
+        """Start a tunnel on `prefer` when it is free, else on an OS-assigned port.
+
+        Picking a free port and binding it are two steps, so another process (another session) can take the
+        port in between. That start is retried on a fresh port; any other failure is final.
+        """
+        for _ in range(START_ATTEMPTS):
+            port = prefer if prefer is not None and _port_free(prefer) else free_port()
+            prefer = None
+            try:
+                return await self._spawn_ready(argv_for(port), port), port
+            except _PortTaken:
+                continue
+        raise TunnelError(f"{argv_for(0)[0]} could not bind a free local port in {START_ATTEMPTS} attempts")
+
+    async def _spawn_ready(self, argv: list[str], port: int) -> Process:
         try:
             proc = await self.runner.spawn(argv)
         except FileNotFoundError:
@@ -301,6 +383,8 @@ class Tunnels:
         deadline = time.monotonic() + READY_TIMEOUT_S
         while True:
             if proc.returncode is not None:
+                if _port_listening(port):
+                    raise _PortTaken
                 raise TunnelError(f"{argv[0]} exited with code {proc.returncode}: {proc.stderr_tail.strip()[-500:]}")
             try:
                 _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 2)
@@ -312,22 +396,6 @@ class Tunnels:
                 continue
             writer.close()
             return proc
-
-    async def _ensure_port_free(self, port: int) -> None:
-        if not _port_listening(port) and _port_bindable(port):
-            return
-        holder = await self._port_holder(port)
-        raise TunnelError(
-            f"local port {port} is already in use by {holder}; stop that process or change the port in the config"
-        )
-
-    async def _port_holder(self, port: int) -> str:
-        try:
-            done = await self.runner.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"], timeout=5)
-            fields = done.stdout.decode(errors="replace").splitlines()[1].split()
-            return f"{fields[0]} (pid {fields[1]})"
-        except Exception:
-            return "another process"
 
     async def _supervise(self, t: _Tunnel) -> None:
         delay = BACKOFF_START_S
@@ -344,22 +412,33 @@ class Tunnels:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, BACKOFF_MAX_S)
                 try:
-                    t.proc = await self._start(t.argv, t.port)
+                    t.proc, port = await self._start(t.argv_for, prefer=t.port)
                 except TunnelError as e:
                     t.last_error = str(e)
                     continue
                 t.reconnects += 1
+                self._move(t, port)
                 started = time.monotonic()
                 t.ready.set()
                 break
 
-    async def _stop(self, t: _Tunnel) -> None:
+    async def _halt(self, t: _Tunnel) -> None:
+        """Stop the process and its supervisor; the tunnel object (and its leases) stays."""
         t.closing = True
+        t.ready.clear()
         if t.supervisor is not None:
             t.supervisor.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t.supervisor
+            t.supervisor = None
         await _terminate(t.proc)
+
+    async def _stop(self, t: _Tunnel) -> None:
+        await self._halt(t)
+
+
+def _port_free(port: int) -> bool:
+    return not _port_listening(port) and _port_bindable(port)
 
 
 def _port_listening(port: int) -> bool:

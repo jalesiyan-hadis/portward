@@ -93,6 +93,8 @@ class FakeRunner:
         self.proxy_greets = True
         self.mute_proxies = 0  # the first N spawned proxies accept connections but never greet
         self.proxy_stderr = ""  # stderr every spawned proxy reports
+        self.steal_ports = 0  # the next N spawned proxies find their port just taken by another process
+        self.thieves: list[asyncio.Server] = []
 
     def script(self, tokens: Sequence[str], result: Any) -> None:
         self.scripts.insert(0, (list(tokens), result))
@@ -136,6 +138,9 @@ class FakeRunner:
         if argv[0] == "cloud-sql-proxy":
             port = int(argv[argv.index("--port") + 1])
             greets = self.proxy_greets and len(self.proxies()) >= self.mute_proxies
+            if self.steal_ports:
+                self.steal_ports -= 1
+                await self.occupy(port)
 
             async def proxy_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
                 await self._proxy_conn(writer, greets)
@@ -158,6 +163,15 @@ class FakeRunner:
 
     def proxies(self) -> list[FakeProcess]:
         return self.processes("cloud-sql-proxy")
+
+    async def occupy(self, port: int) -> None:
+        """Another process (another portward session, say) starts listening on `port`."""
+        self.thieves.append(await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", port))
+
+    def release_thieves(self) -> None:
+        for server in self.thieves:
+            server.close()
+        self.thieves.clear()
 
     def crash_forward(self) -> None:
         running = [p for p in self.forwards() if p.running]

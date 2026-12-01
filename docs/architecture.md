@@ -93,22 +93,23 @@ masks every resolved password in the detail, outcome and error text.
 
 ## Database path
 
-1. `tunnels.ensure_db(alias)` starts one `cloud-sql-proxy` **per Cloud SQL instance** on the configured fixed port,
-   lazily on first use. Aliases on the same instance share it. A dead proxy is restarted on the next call.
+1. `tunnels.use_db(alias)` holds one `cloud-sql-proxy` **per Cloud SQL instance** for the duration of the tool call,
+   starting it lazily on first use on an OS-assigned port (see [Tunnel ports](#tunnel-ports)).
+   Aliases on the same instance share it. A dead proxy is restarted on the next call.
 2. `password(alias)` resolves the reference once and caches it for the server's lifetime; the cached values feed
    `mask()`.
 3. `open_db` connects with `connect_db(...)` (pymysql, no multi-statements). On a `read_only` alias it runs
    `verify_read_only_grants` **before anything else**, then (for `query`) `SET SESSION TRANSACTION READ ONLY` and
    `max_execution_time`.
 4. `query` opens a new connection per call, fetches at most `max_rows + 1` rows to detect truncation, and closes.
-   `run_script` opens and closes one connection only to verify grants, then hands the credentials to the child
-   through the `inject` map.
+   `run_script` opens and closes one connection only to verify grants, then hands the credentials and the proxy's
+   current port to the child through the `inject` map. It holds its tunnels until the child exits.
 
 ## API path
 
-- **`read_write` API:** a persistent, **supervised** `kubectl port-forward --context …` per alias on
-  `api.local_port`. `_supervise` restarts it with backoff (0.5 s, doubling to 30 s, reset after 60 s stable) and
-  counts reconnects for `status()`.
+- **`read_write` API:** a **supervised** `kubectl port-forward --context …` per alias on an OS-assigned port, held
+  through `use_api(alias)`. `_supervise` restarts it with backoff (0.5 s, doubling to 30 s, reset after 60 s stable)
+  and counts reconnects for `status()`.
 - **`read_only` API:** `temporary_api(alias)` opens a forward on an OS-assigned port for the one call and terminates
   it afterwards. No listener is left behind, and the agent never learns a usable port.
 - `wait_for_rollout` finds the one Deployment matching the service selector, runs `kubectl rollout status`, and
@@ -121,13 +122,28 @@ masks every resolved password in the detail, outcome and error text.
 `tunnels.Runner` is the only place portward starts processes:
 
 - `spawn(argv)` for long-lived tunnels.
-- `run(argv, env, cwd, timeout)` for one-shot commands: kubectl queries, `run_script`, `lsof`.
+- `run(argv, env, cwd, timeout)` for one-shot commands: kubectl queries and `run_script`.
 
 `AsyncioRunner` never lets a child inherit stdin or stdout, because stdout is the MCP channel. It starts each child
 in its own session and kills the process group on timeout or cancellation.
 
-Before binding a fixed port, `_start` checks that the port is free and names the holder via `lsof` if it is not.
-It then waits until the port accepts connections, or the process exits (reporting its stderr).
+`_start` waits until the port accepts connections, or the process exits (reporting its stderr).
+
+## Tunnel ports
+
+Every Claude Code session runs its own `portward serve`, so tunnels belong to one server and never to a shared
+fixed port. That lets several sessions use the same alias at once.
+
+- **Ports.** `_start` takes a port from `free_port()` (bind to port 0, then release it). Picking and binding are two
+  steps, so another process can take the port in between. When the child exits while something else now listens
+  on its port, `_start` retries on a fresh port, up to `START_ATTEMPTS` (3). Any other failure is final.
+- **Restarts keep the port when they can.** A dead proxy (restarted on the next call), a crashed forward (restarted
+  by `_supervise`) and `restart_api` (after a rollout) all try the old port first, and fall back to a fresh one only
+  when it is taken. `last_error` then says `restarted on port <new> because port <old> was taken`.
+- **Leases.** `use_db` / `use_api` are context managers. Each holds the tunnel (`users` + 1) under the lock that
+  also starts it. `query` and `http` hold it for one call, `run_script` until its child exits.
+- **`forward`.** `tunnels.forward` marks the tunnel `forwarded` and returns its port.
+- `status()` shows each tunnel's current `port`, `in_use` (the lease count) and `forwarded`.
 
 Every kubectl command line is built by `tunnels.kubectl(api, …)`, which always adds `--context`.
 

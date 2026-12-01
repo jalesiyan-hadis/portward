@@ -76,6 +76,9 @@ exception is the machine check in `doctor` (`kubectl version --client`), which t
 - `decision` is the gate's verdict (for example `prompt_accepted`, the record of what a human approved). An error
   after it does not overwrite it; it shows up in `outcome` as `error: …`.
 - Child processes never inherit portward's stdin or stdout, and all tunnels are terminated when the server stops.
+- Tunnels belong to one server (one Claude Code session) and run on OS-assigned ports. portward only connects through
+  tunnels it started itself: it never reuses a listener another session or process opened. A port taken by
+  something else between picking and binding is never trusted; the start is retried on a fresh port.
 
 ## What portward does not protect against
 

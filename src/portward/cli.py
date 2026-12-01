@@ -8,7 +8,6 @@ import contextlib
 import json
 import re
 import signal
-import socket
 import sys
 import urllib.error
 import urllib.parse
@@ -456,7 +455,7 @@ def _init(runner: Runner) -> int:
 def _print_closing_note(path: Path) -> None:
     print(
         f"\nconfig: {path}\n"
-        "You can edit it by hand (aliases, inject names, ports, confirm mode).\n"
+        "You can edit it by hand (aliases, inject names, confirm mode).\n"
         "Then run `portward doctor [alias]` to validate it, and restart Claude Code:\n"
         "the config is read once at start."
     )
@@ -476,7 +475,6 @@ def _init_project(
     if existing and alias in existing.envs and not _ask(questionary.confirm(replace_question, default=False)):
         print(f"kept existing alias '{alias}'")
         return text, None
-    used = _used_ports(existing, exclude=alias)
     for kind, resource in (("db", db), ("api", api)):
         if resource:
             access = questionary.select(f"{kind}.access", choices=list(ACCESS_MODES), default="read_only")
@@ -490,11 +488,8 @@ def _init_project(
                 default=f"keyring:portward/{alias}",
             )
         )
-        db["port"] = int(_ask(questionary.text("Local DB port", default=str(_suggest_port(13306, used)))))
-        used.add(db["port"])
         body["db"] = db
     if api:
-        api["local_port"] = int(_ask(questionary.text("Local API port", default=str(_suggest_port(18080, used)))))
         health = _ask(questionary.text("Health path (blank for none)", default="")).strip()
         if health:
             api["health_path"] = health
@@ -592,28 +587,6 @@ def _pick_api(project: str, sh: Any, sh_json: Any) -> dict | None:
     ports = [str(p["port"]) for p in services[service]["spec"].get("ports", [])]
     port = _ask(questionary.select("Service port", choices=ports, default=ports[0] if ports else None))
     return {"context": context, "namespace": namespace, "service": service, "port": int(port)}
-
-
-def _used_ports(config: Config | None, exclude: str) -> set[int]:
-    used: set[int] = set()
-    for env in config.envs.values() if config else []:
-        if env.name == exclude:
-            continue
-        if env.db:
-            used.add(env.db.port)
-        if env.api:
-            used.add(env.api.local_port)
-    return used
-
-
-def _suggest_port(start: int, used: set[int]) -> int:
-    port = start
-    while True:
-        if port not in used:
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", port)) != 0:
-                    return port
-        port += 1
 
 
 def _write_alias(text: str, alias: str, body: dict) -> str:
